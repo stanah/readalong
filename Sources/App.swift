@@ -70,70 +70,6 @@ struct ModelMenu: View {
     }.labelsHidden().fixedSize().controlSize(.small).help(title)
   }
 }
-struct TokenBudgetView: View {
-  @ObservedObject var s: Studio
-  @State private var showing = false
-  @State private var draft = ""
-
-  var body: some View {
-    let usage = s.usage
-    let limit = s.opt.tokenLimit
-    let warning = limit > 0 && Double(usage.total) >= Double(limit) * 0.8
-    let value = usage.total.formatted() + (usage.unknown ? "＋不明" : "")
-    let ceiling = limit > 0 ? " / " + limit.formatted() : ""
-    Button {
-      draft = String(limit)
-      showing = true
-    } label: {
-      Text(value + ceiling + " トークン").monospacedDigit().lineLimit(1)
-        .foregroundStyle(s.budgetStop != nil ? Color.red : warning ? Color.orange : Color.primary)
-    }.help("Claude Code の使用量と上限を確認・変更します")
-    .popover(isPresented: $showing) {
-      VStack(alignment: .leading, spacing: 12) {
-        Text("この記録のトークン使用量").font(.headline)
-        LabeledContent("入力", value: usage.input.formatted())
-        LabeledContent("出力", value: usage.output.formatted())
-        LabeledContent("キャッシュ作成", value: usage.cacheWrite.formatted())
-        LabeledContent("キャッシュ読込", value: usage.cacheRead.formatted())
-        Divider()
-        LabeledContent("合計", value: value).bold()
-        if limit > 0 && !usage.unknown {
-          ProgressView(value: min(1, Double(usage.total) / Double(limit)))
-          Text("残り " + max(0, limit - usage.total).formatted() + " トークン")
-        }
-        if let stop = s.budgetStop { Text(stop).foregroundStyle(.red) }
-        if usage.unknown { Text("使用量が不明な処理があります。上限設定中は追加送信を停止します。").foregroundStyle(.orange) }
-        Text("書記・アシスト・Web検索・接続テストの合計です。契約全体の使用量とは異なります。")
-        Divider()
-        Text("記録ごとの上限（0で無制限）").bold()
-        HStack {
-          TextField("例 50000", text: $draft).textFieldStyle(.roundedBorder)
-          Button("保存") {
-            if let number = Int(draft) { s.setTokenLimit(number); showing = false }
-          }.disabled(s.aiBusy || (Int(draft) ?? -1) < 0)
-        }
-        if s.aiBusy { Text("処理が終了すると変更できます。") }
-        Text("次回も同じ上限を使います。応答後に上限に達すると次の送信を止めます。処理中の分で超過する場合があります。録音と文字起こしは続きます。")
-          .foregroundStyle(.secondary)
-      }.font(.callout).foregroundStyle(.primary).frame(width: 330).fixedSize(horizontal: false, vertical: true).padding(18)
-    }
-  }
-}
-
-struct AssistWebToggle: View {
-  @ObservedObject var s: Studio
-
-  var body: some View {
-    Toggle("アシストのWeb検索を許可", isOn: Binding(
-      get: { s.opt.webSearch },
-      set: { s.opt.setWebSearch($0) }
-    ))
-    .toggleStyle(.switch).controlSize(.small)
-    .disabled(s.checking || s.inTransition || s.installingUpdate)
-    .help("Claude Code が必要に応じて検索語を外部に送信します。選択は次回も引き継ぎます。")
-  }
-}
-
 struct Setup: View {
   @ObservedObject var s: Studio
   @Environment(\.dismiss) private var dismiss
@@ -194,16 +130,7 @@ struct Setup: View {
               Button("参照…") { choose { s.opt.claude = $0 } }
             }.disabled(s.enabled || s.preparing)
             if s.enabled { Text("実行ファイルを変更するには Claude Code をオフにします。").font(.callout) }
-            HStack {
-              Text("書記")
-              ModelMenu(title: "書記のモデル", name: $s.opt.scribe)
-              Spacer()
-              Text("アシスト")
-              ModelMenu(title: "アシストのモデル", name: $s.opt.assist)
-            }.disabled(s.checking || s.writing || s.pinging)
-            AssistWebToggle(s: s)
-            Text("オンにすると、自動・手動の質問で必要なときにClaudeが検索します。会話や資料に基づく検索語が外部に送られ、ログに残る場合があります。").font(.caption).foregroundStyle(.secondary)
-            SummaryInterval(seconds: $s.opt.interval)
+            ClaudeSettings(s: s)
             Text("こちらは文字起こし後の文章を扱うモデルです。Claude Code の接続先で動作し、Mac へのダウンロードは不要です。")
               .font(.caption).foregroundStyle(.secondary)
           }
@@ -282,6 +209,25 @@ struct AdviceItem: View {
       .background(color.opacity(0.07), in: RoundedRectangle(cornerRadius: 11))
   }
 }
+private struct RecordingActions: View {
+  let aiEnabled: Bool
+  let canStart: Bool
+  let onStart: () -> Void
+
+  var body: some View {
+    HStack {
+      Text(aiEnabled ? "会議の設定を確定して記録を開始します。" : "書記とアシストを使う場合は Claude Code をオンにします。")
+        .font(.callout).foregroundStyle(.secondary)
+      Spacer()
+      Button {
+        onStart()
+      } label: {
+        Label("記録を開始", systemImage: "record.circle").padding(.horizontal, 9)
+      }.controlSize(.large).buttonStyle(.borderedProminent).disabled(!canStart)
+    }
+  }
+}
+
 struct MainView: View {
   @ObservedObject var s: Studio
   @ObservedObject var updater: UpdateController
@@ -531,29 +477,7 @@ struct MainView: View {
               .font(.caption).foregroundStyle(.secondary).fixedSize(
                 horizontal: false, vertical: true)
               Divider()
-              HStack {
-                Label("Claude Code", systemImage: "sparkles").font(.headline)
-                Spacer()
-                if s.preparing || s.pinging { ProgressView().controlSize(.mini) }
-                Text(s.connectionStatus).font(.caption).foregroundStyle(.secondary)
-                aiSwitch.labelsHidden()
-              }
-              HStack(spacing: 6) {
-                Text("書記")
-                ModelMenu(title: "書記のモデル", name: $s.opt.scribe)
-                Spacer(minLength: 4)
-                Text("アシスト")
-                ModelMenu(title: "アシストのモデル", name: $s.opt.assist)
-              }
-              HStack {
-                SummaryInterval(seconds: $s.opt.interval).fixedSize().controlSize(.small)
-                Spacer()
-                if s.enabled { ConnectionTest(s: s) }
-              }
-              if s.enabled {
-                Text("接続テストでは確認用の短文だけを送信します。")
-                  .font(.caption).foregroundStyle(.secondary)
-              }
+              claudeSettings
             }.frame(width: 282, alignment: .leading).padding(19)
               .background(.background, in: RoundedRectangle(cornerRadius: 13))
               .overlay(RoundedRectangle(cornerRadius: 13).stroke(.quaternary))
@@ -561,20 +485,27 @@ struct MainView: View {
         }.frame(maxWidth: 945).padding(23).frame(maxWidth: .infinity)
       }
       Divider()
-      HStack {
-        VStack(alignment: .leading, spacing: 4) {
-          AssistWebToggle(s: s)
-          Text("Claude Code がオンのとき、必要に応じて検索語を外部に送信します。選択は次回も引き継ぎます。")
-            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-        Spacer()
-        Button {
-          startConfirm = true
-        } label: {
-          Label("記録を開始", systemImage: "record.circle").padding(.horizontal, 9)
-        }.controlSize(.large).buttonStyle(.borderedProminent).disabled(!canStart)
+      RecordingActions(aiEnabled: s.enabled, canStart: canStart) {
+        startConfirm = true
       }.frame(maxWidth: 945).padding(.horizontal, 23).padding(.vertical, 10)
     }.background(Color(nsColor: .controlBackgroundColor).opacity(0.4))
+  }
+  private var claudeSettings: some View {
+    VStack(alignment: .leading, spacing: 13) {
+      HStack {
+        Label("Claude Code", systemImage: "sparkles").font(.headline)
+        Spacer()
+        if s.preparing || s.pinging { ProgressView().controlSize(.mini) }
+        Text(s.connectionStatus).font(.caption).foregroundStyle(.secondary)
+        aiSwitch.labelsHidden()
+      }
+      ClaudeSettings(s: s)
+      if s.enabled {
+        ConnectionTest(s: s)
+        Text("接続テストでは確認用の短文だけを送信します。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+    }
   }
   var inputs: some View {
     VStack(alignment: .leading, spacing: 11) {
@@ -858,7 +789,7 @@ struct MainView: View {
       if !s.mini {
         Label(s.demo ? "サンプル" : "音声は Mac 内のみ", systemImage: "lock.shield").foregroundStyle(teal)
       }
-      if !s.demo { TokenBudgetView(s: s).layoutPriority(1) }
+      if !s.demo && s.state != .ready { TokenBudgetView(s: s).layoutPriority(1) }
       Spacer()
       if !s.demo {
         if s.preparing || s.pinging { ProgressView().controlSize(.mini) }
