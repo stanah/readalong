@@ -253,8 +253,11 @@ struct Options {
     fs.isExecutableFile(atPath: whisper) && fs.isReadableFile(atPath: model)
       && model.lowercased().hasSuffix(".bin")
   }
-  static func read() -> Options {
-    let d = UserDefaults.standard
+  mutating func setWebSearch(_ allowed: Bool, defaults: UserDefaults = .standard) {
+    webSearch = allowed
+    defaults.set(allowed, forKey: "assistWebSearch")
+  }
+  static func read(from d: UserDefaults = .standard) -> Options {
     var o = Options()
     o.model = d.string(forKey: "model") ?? o.model
     if !fs.isReadableFile(atPath: o.model), let spec = SpeechModel.entry(o.model),

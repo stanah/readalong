@@ -230,6 +230,17 @@ enum ConversationChecks {
         model: "test")
       preconditionFailure("unsupported tool")
     } catch {}
+    let suite = "ReadalongTests-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var preferences = Options.read(from: defaults)
+    precondition(!preferences.webSearch)
+    for choice in [true, false] {
+      preferences.setWebSearch(choice, defaults: defaults)
+      precondition(preferences.webSearch == choice && Options.read(from: defaults).webSearch == choice)
+    }
+    precondition(defaults.object(forKey: "model") == nil)
+    print("PASS: web search preference persists both choices independently before recording")
     let webCLI = root.appendingPathComponent("web-fixture")
     try put(
       """

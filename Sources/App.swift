@@ -70,6 +70,20 @@ struct ModelMenu: View {
     }.labelsHidden().fixedSize().controlSize(.small).help(title)
   }
 }
+struct AssistWebToggle: View {
+  @ObservedObject var s: Studio
+
+  var body: some View {
+    Toggle("アシストのWeb検索を許可", isOn: Binding(
+      get: { s.opt.webSearch },
+      set: { s.opt.setWebSearch($0) }
+    ))
+    .toggleStyle(.switch).controlSize(.small)
+    .disabled(s.checking || s.inTransition || s.installingUpdate)
+    .help("Claude Code が必要に応じて検索語を外部に送信します。選択は次回も引き継ぎます。")
+  }
+}
+
 struct Setup: View {
   @ObservedObject var s: Studio
   @Environment(\.dismiss) private var dismiss
@@ -137,7 +151,7 @@ struct Setup: View {
               Text("アシスト")
               ModelMenu(title: "アシストのモデル", name: $s.opt.assist)
             }.disabled(s.checking || s.writing || s.pinging)
-            Toggle("アシストのWeb検索を許可", isOn: $s.opt.webSearch).disabled(s.checking)
+            AssistWebToggle(s: s)
             Text("オンにすると、自動・手動の質問で必要なときにClaudeが検索します。会話や資料に基づく検索語が外部に送られ、ログに残る場合があります。").font(.caption).foregroundStyle(.secondary)
             SummaryInterval(seconds: $s.opt.interval)
             Text("こちらは文字起こし後の文章を扱うモデルです。Claude Code の接続先で動作し、Mac へのダウンロードは不要です。")
@@ -313,7 +327,7 @@ struct MainView: View {
     } message: {
       Text(
         s.opt.inputNotice + "\n音声と会議の設定をこの Mac に保存します。他の人の音声を収録する場合は了承を確認してください。"
-          + (s.enabled ? "\nClaude Code へのテキスト送信が有効です。" : "\nClaude Code はオフです。"))
+          + (s.enabled ? "\nClaude Code へのテキスト送信が有効です。アシストのWeb検索は\(s.opt.webSearch ? "オン" : "オフ")です。" : "\nClaude Code はオフです。"))
     }
   }
   func infoBar(_ message: String, dismiss: @escaping () -> Void) -> some View {
@@ -498,8 +512,11 @@ struct MainView: View {
       }
       Divider()
       HStack {
-        Text(s.enabled ? "会議の設定を確定して記録を開始します。" : "書記とアシストを使う場合は Claude Code をオンにします。")
-          .font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+          AssistWebToggle(s: s)
+          Text("Claude Code がオンのとき、必要に応じて検索語を外部に送信します。選択は次回も引き継ぎます。")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
         Spacer()
         Button {
           startConfirm = true
