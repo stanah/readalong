@@ -98,6 +98,62 @@ enum DebugChecks {
     else {
       throw Problem("映像から発言時の画面を抽出できません。")
     }
+    let originalTranscript = try Data(contentsOf: session.transcript)
+    let originalFrame = try Data(contentsOf: session.dir.appendingPathComponent(frame))
+    controller.restore(session.dir)
+    let id = final.issues[0].id
+    var edit = final.draft(for: 2, addingTo: final.issues[0])
+    edit.title = "時間表示の更新"
+    edit.acceptance = "表示が毎秒進む"
+    edit.status = .corrected
+    do {
+      try await controller.saveRevision(edit, sessionID: UUID())
+      preconditionFailure()
+    } catch {}
+    try await controller.saveRevision(edit, sessionID: run.id)
+    controller.restore(session.dir)
+    guard let updated = controller.report, let firstIssue = controller.issue else {
+      preconditionFailure()
+    }
+    precondition(
+      firstIssue.id == id && firstIssue.history.count == 2 && firstIssue.evidence.count == 3)
+    precondition(firstIssue.history.first?.editedAt == nil && firstIssue.current.editedAt != nil)
+    precondition(
+      firstIssue.evidence.last?.image != nil && firstIssue.current.acceptance == edit.acceptance)
+    let markdown = try String(
+      contentsOf: session.dir.appendingPathComponent("issues/DBG-001.md"), encoding: .utf8)
+    precondition(markdown.contains(edit.acceptance) && markdown.contains("訂正"))
+    let timeline = updated.timeline.map(\.at)
+    precondition(timeline == timeline.sorted() && timeline.count == turns.count + events.count)
+    var new = updated.draft(for: 4)
+    new.category = .ux
+    try await controller.saveRevision(new, sessionID: run.id)
+    let addedID = controller.selection
+    precondition(addedID != nil && addedID != id)
+    controller.restore(session.dir)
+    precondition(
+      controller.report?.issues.last?.id == addedID && controller.report?.issues.count == 2)
+    var withdrawal = firstIssue.current
+    withdrawal.status = .withdrawn
+    try await controller.saveRevision(withdrawal, sessionID: run.id)
+    let summary = try String(
+      contentsOf: session.dir.appendingPathComponent("HANDOFF.md"), encoding: .utf8)
+    precondition(summary.contains("撤回　時間表示の更新") && summary.contains("DBG-002"))
+    let currentTranscript = try Data(contentsOf: session.transcript)
+    let currentFrame = try Data(contentsOf: session.dir.appendingPathComponent(frame))
+    precondition(originalTranscript == currentTranscript && originalFrame == currentFrame)
+    let pieces = ["記録中のタイマーが", "進まない", "文字が見づらい", "タイマーの件は撤回します"].enumerated().map {
+      n, text in Utterance(at: Double(n), until: Double(n + 1), track: .mic, text: text)
+    }
+    var segmented = DebugReport(run: run, turns: pieces, events: [])
+    try segmented.local()
+    precondition(segmented.issues.count == 2 && segmented.issues[0].history[0].speech == [0, 1])
+    precondition(
+      segmented.issues[0].current.status == .withdrawn
+        && segmented.issues[1].current.status == .open)
+    print(
+      "PASS: manual additions, retained IDs and evidence, timeline, named withdrawal and handoff refresh"
+    )
     let repeated = ["タイマーが進まない", "文字が見づらい", "まだタイマーが進まない", "さっきのは撤回します"].enumerated().map {
       n, text in
       Utterance(at: Double(6 + n), until: Double(7 + n), track: .mic, text: text)

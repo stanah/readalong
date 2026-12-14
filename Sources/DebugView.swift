@@ -5,6 +5,7 @@ struct DebugView: View {
   @ObservedObject var d: DebugController
   @ObservedObject var studio: Studio
   @State private var confirm = false
+  @State private var edit: IssueEdit?
   @State private var archives = [URL]()
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -28,6 +29,9 @@ struct DebugView: View {
       .onAppear { archives = d.archives() }
       .onDisappear { d.player?.pause() }
       .interactiveDismissDisabled(d.busy)
+      .sheet(item: $edit) { draft in
+        IssueEditor(d: d, studio: studio, draft: draft)
+      }
       .alert("デバッグ記録を開始しますか？", isPresented: $confirm) {
         Button("キャンセル", role: .cancel) {}
         Button("記録を開始") {
@@ -166,7 +170,14 @@ struct DebugView: View {
           ScrollView {
             VStack(alignment: .leading, spacing: 10) {
               if let issue = d.issue {
-                Text(issue.current.title).font(.headline)
+                HStack {
+                  Text(issue.current.title).font(.headline)
+                  Spacer()
+                  Button("編集…") {
+                    d.player?.pause()
+                    edit = IssueEdit(session: report.run.id, revision: issue.current, quote: nil)
+                  }
+                }
                 ForEach(issue.evidence) { e in
                   HStack {
                     Button("\(stamp(e.at)) の発言") { d.seek(e.at) }
@@ -201,14 +212,39 @@ struct DebugView: View {
                 Text("変更履歴").font(.headline)
                 ForEach(issue.history.indices, id: \.self) { n in
                   let h = issue.history[n]
-                  Text("\(h.status.rawValue)　\(h.title)　\(h.actual)　\(h.expected)").textSelection(
-                    .enabled)
+                  Text("\(h.origin)　\(h.status.rawValue)　\(h.title)　\(h.actual)　\(h.expected)")
+                    .textSelection(
+                      .enabled)
                 }
               } else {
-                ForEach(report.turns) { t in Button(t.line) { d.seek(t.at) }.buttonStyle(.link) }
-                Divider()
-                ForEach(report.events) { event in
-                  Button(event.line) { d.seek(event.at) }.buttonStyle(.link)
+                Text("全発言・操作履歴").font(.headline)
+                if report.turns.isEmpty { Text("認識された発言はありません。") }
+                ForEach(report.timeline) { entry in
+                  switch entry {
+                  case .speech(let n, let t):
+                    HStack(alignment: .top) {
+                      Button(t.line) { d.seek(t.at) }.buttonStyle(.link)
+                      Spacer()
+                      Menu("問題に追加") {
+                        Button("新しい問題…") {
+                          d.seek(t.at)
+                          edit = IssueEdit(
+                            session: report.run.id, revision: report.draft(for: n), quote: t.line)
+                        }
+                        ForEach(report.issues) { prior in
+                          Button("\(prior.code)　\(prior.current.title)") {
+                            d.seek(t.at)
+                            edit = IssueEdit(
+                              session: report.run.id,
+                              revision: report.draft(for: n, addingTo: prior), quote: t.line)
+                          }.disabled(prior.evidence.contains { $0.id == t.id })
+                        }
+                      }.fixedSize()
+                    }
+                  case .operation(let event):
+                    Button(event.line) { d.seek(event.at) }.buttonStyle(.plain)
+                      .font(.caption).foregroundStyle(.secondary)
+                  }
                 }
               }
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -216,5 +252,82 @@ struct DebugView: View {
         }.padding(.leading, 10).frame(minWidth: 420)
       }
     }
+  }
+}
+
+private struct IssueEdit: Identifiable {
+  let id = UUID()
+  let session: UUID
+  let revision: DebugRevision
+  let quote: String?
+}
+
+private struct IssueEditor: View {
+  @ObservedObject var d: DebugController
+  @ObservedObject var studio: Studio
+  let draft: IssueEdit
+  @State private var revision: DebugRevision
+  @State private var steps: String
+  @State private var saving = false
+  @State private var errorText = ""
+  @Environment(\.dismiss) private var dismiss
+
+  init(d: DebugController, studio: Studio, draft: IssueEdit) {
+    self.d = d
+    self.studio = studio
+    self.draft = draft
+    _revision = State(initialValue: draft.revision)
+    _steps = State(initialValue: draft.revision.steps.joined(separator: "\n"))
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(draft.quote == nil ? "問題を編集" : "発言を問題に追加").font(.title2.bold())
+      if let quote = draft.quote { Text(quote).lineLimit(3).textSelection(.enabled) }
+      ScrollView {
+        Form {
+          TextField("タイトル", text: $revision.title, axis: .vertical)
+          Picker("分類", selection: $revision.category) {
+            ForEach(DebugKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          }
+          Picker("状態", selection: $revision.status) {
+            ForEach(DebugState.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          }
+          TextField("実際の動作", text: $revision.actual, axis: .vertical)
+          TextField("期待する動作", text: $revision.expected, axis: .vertical)
+          LabeledContent("再現手順（1行に1つ）") {
+            TextEditor(text: $steps).frame(minHeight: 88)
+          }
+          TextField("受け入れ条件", text: $revision.acceptance, axis: .vertical)
+          TextField("未確認事項", text: $revision.unknown, axis: .vertical)
+        }.textFieldStyle(.roundedBorder).padding(6)
+      }.disabled(saving)
+      if !errorText.isEmpty { Text(errorText).foregroundStyle(.orange) }
+      HStack {
+        Text("元の発言と変更履歴を残し、引き継ぎ資料を更新します。").font(.caption)
+        Spacer()
+        Button("キャンセル") { dismiss() }.disabled(saving)
+        Button("保存") {
+          guard !saving && !studio.installingUpdate && !studio.debugBusy else { return }
+          saving = true
+          studio.debugBusy = true
+          revision.steps = steps.components(separatedBy: .newlines).map {
+            $0.trimmingCharacters(in: .whitespaces)
+          }.filter { !$0.isEmpty }
+          Task {
+            defer {
+              saving = false
+              studio.debugBusy = false
+            }
+            do {
+              try await d.saveRevision(revision, sessionID: draft.session)
+              dismiss()
+            } catch { errorText = error.localizedDescription }
+          }
+        }.buttonStyle(.borderedProminent)
+          .disabled(
+            saving || revision.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+    }.padding(20).frame(width: 650, height: 550).interactiveDismissDisabled(saving)
   }
 }

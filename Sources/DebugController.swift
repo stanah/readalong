@@ -21,7 +21,7 @@ enum DebugProcessing {
     defer { reader.cancelReading() }
     var pending = [(Double, Int, Int)]()
     for i in report.issues.indices {
-      for j in report.issues[i].evidence.indices {
+      for j in report.issues[i].evidence.indices where report.issues[i].evidence[j].image == nil {
         pending.append((report.issues[i].evidence[j].at, i, j))
       }
     }
@@ -100,6 +100,17 @@ enum DebugProcessing {
     } else {
       try report.local()
     }
+    try await attachImages(session, report: &report)
+    try session.writeDebug(run, to: session.runInfo)
+    try report.export(session)
+    return report
+  }
+
+  static func attachImages(_ session: Session, report: inout DebugReport) async throws {
+    let run = report.run
+    guard report.issues.contains(where: { $0.evidence.contains { $0.image == nil } }) else {
+      return
+    }
     let asset = AVURLAsset(url: session.movie)
     var extracted = false
     if !run.video.isEmpty && !report.issues.isEmpty {
@@ -113,7 +124,7 @@ enum DebugProcessing {
       for i in report.issues.indices {
         let relative = "evidence/" + report.issues[i].code
         try privateFolder(session.dir.appendingPathComponent(relative))
-        for j in report.issues[i].evidence.indices {
+        for j in report.issues[i].evidence.indices where report.issues[i].evidence[j].image == nil {
           let e = report.issues[i].evidence[j]
           let time = CMTime(seconds: e.at, preferredTimescale: 60000)
           guard let frame = try? await generator.image(at: time),
@@ -126,9 +137,27 @@ enum DebugProcessing {
         }
       }
     }
-    try session.writeDebug(run, to: session.runInfo)
-    try report.export(session)
-    return report
+  }
+
+  static func revise(_ session: Session, report original: DebugReport, change: DebugRevision)
+    async throws -> DebugReport
+  {
+    var next = original
+    var revision = change
+    revision.title = revision.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    revision.editedAt = Date()
+    try next.apply(revision)
+    let index = revision.issue - 1
+    if index >= original.issues.count
+      || next.issues[index].evidence.count != original.issues[index].evidence.count
+    {
+      try await attachImages(session, report: &next)
+    }
+    do { try next.export(session) } catch {
+      try? original.export(session)
+      throw error
+    }
+    return next
   }
 }
 
@@ -285,6 +314,18 @@ enum DebugProcessing {
     player = result.run.video.isEmpty ? nil : AVPlayer(url: session.movie)
     if let first = issue?.evidence.first { seek(first.at) }
   }
+  func saveRevision(_ change: DebugRevision, sessionID: UUID) async throws {
+    guard !busy, let folder, let report, report.run.id == sessionID else {
+      throw Problem("編集中の記録が変更されました。")
+    }
+    phase = .processing
+    defer { phase = .idle }
+    let updated = try await DebugProcessing.revise(folder, report: report, change: change)
+    self.report = updated
+    selection = updated.issues[change.issue - 1].id
+    if let n = change.speech.last { seek(updated.turns[n].at) }
+  }
+
   func seek(_ t: Double) {
     player?.pause()
     player?.seek(
@@ -303,7 +344,11 @@ enum DebugProcessing {
       let run = try JSONDecoder().decode(DebugRun.self, from: Data(contentsOf: session.runInfo))
       let items = try JSONDecoder().decode(
         [DebugIssue].self, from: Data(contentsOf: dir.appendingPathComponent("issues.json")))
-      guard items.allSatisfy({ $0.sessionID == run.id && !$0.history.isEmpty }) else {
+      guard
+        items.enumerated().allSatisfy({ n, item in
+          item.sessionID == run.id && !item.history.isEmpty && item.current.issue == n + 1
+        })
+      else {
         throw Problem("問題履歴を確認できません。")
       }
       message = ""
