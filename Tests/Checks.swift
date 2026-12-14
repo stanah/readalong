@@ -6,6 +6,7 @@ import Foundation
     let root = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try privateFolder(root)
     defer { try? fs.removeItem(at: root) }
+    try await DebugChecks.run(in: root)
     let session = try Session.make(in: root)
     var jobs = [Clip]()
     let writer = TrackWriter(.teams, session) { jobs.append($0) }

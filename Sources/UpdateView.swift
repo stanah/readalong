@@ -23,7 +23,7 @@ import SwiftUI
       NSApp.terminate(nil)
       // AppKit can decline termination during a modal transition. The replacement
       // is running and the old, never-recording instance has no ongoing work.
-      if s.state == .ready && !s.locked { Darwin.exit(EXIT_SUCCESS) }
+      if s.state == .ready && !s.locked && !s.debugBusy { Darwin.exit(EXIT_SUCCESS) }
     }
   }
 
@@ -72,7 +72,7 @@ import SwiftUI
   var origin: String { source == .github ? "GitHub · stanah/readalong" : "この Mac" }
 
   func install(_ s: Studio) {
-    guard let item = available, !s.locked, !checking, s.state == .ready else { return }
+    guard let item = available, !s.locked && !s.debugBusy, !checking, s.state == .ready else { return }
     requestID = UUID()
     s.installingUpdate = true
     message = "更新ファイルを取得して署名を確認しています…"
@@ -156,10 +156,10 @@ struct UpdatePanel: View {
         if updater.available != nil {
           Button("更新して再起動") {
             if s.draft.isEmpty { updater.install(s) } else { updater.warnDraft = true }
-          }.keyboardShortcut(.defaultAction).disabled(s.locked || updater.checking)
+          }.keyboardShortcut(.defaultAction).disabled(s.locked || s.debugBusy || updater.checking)
         } else {
           Button("もう一度確認") { updater.check(online: true) }
-            .disabled(s.locked || updater.checking)
+            .disabled(s.locked || s.debugBusy || updater.checking)
         }
       }
     }.padding(22).frame(width: 440).fixedSize(horizontal: false, vertical: true)

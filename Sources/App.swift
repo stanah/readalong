@@ -5,7 +5,7 @@ import SwiftUI
 @MainActor final class GuardWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
   weak var studio: Studio?
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if studio?.locked == true {
+    if studio?.locked == true || studio?.debugBusy == true {
       studio?.problem = "終了するには記録を止め、処理が終わるまでお待ちください。"
       return .terminateCancel
     }
@@ -15,6 +15,8 @@ import SwiftUI
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 @main struct ReadalongApp: App {
+  @Environment(\.openWindow) private var openWindow
+  @StateObject var debug = DebugController()
   @StateObject var studio = Studio()
   @StateObject var updater = UpdateController()
   @NSApplicationDelegateAdaptor(GuardWindow.self) var delegate
@@ -28,19 +30,32 @@ import SwiftUI
         }
         .onChange(of: studio.locked, initial: true) { _, locked in
           DispatchQueue.main.async {
-            for win in NSApp.windows where win.isVisible && win.canBecomeMain {
+            for win in NSApp.windows where win.isVisible && win.canBecomeMain && win.title != "Readalong デバッグ" {
               win.standardWindowButton(.closeButton)?.isEnabled = !locked
             }
           }
         }
     }.defaultSize(width: 1050, height: 725).windowResizability(.contentSize)
       .commands {
-        CommandGroup(replacing: .newItem) {}
+        CommandGroup(replacing: .newItem) {
+          Button("デバッグモード…") { openWindow(id: "debug") }.disabled(studio.installingUpdate)
+        }
         CommandGroup(after: .appInfo) {
           Button("アップデートを確認…") { updater.show = true }
-            .disabled(studio.state != .ready || studio.locked || updater.show)
+            .disabled(studio.state != .ready || studio.debugBusy || studio.locked || updater.show)
         }
       }
+    Window("Readalong デバッグ", id: "debug") {
+      DebugView(d: debug, studio: studio)
+        .onChange(of: studio.debugBusy, initial: true) { _, busy in
+          DispatchQueue.main.async {
+            for win in NSApp.windows where win.title == "Readalong デバッグ" {
+              win.standardWindowButton(.closeButton)?.isEnabled = !busy
+            }
+          }
+        }
+    }.defaultSize(width: 880, height: 700)
+      .restorationBehavior(.disabled)
   }
 }
 private let models = ["haiku", "sonnet", "opus"]
@@ -196,6 +211,7 @@ struct MainView: View {
   @State private var consent = false
   @State private var startConfirm = false
   @State private var details = false
+  @Environment(\.openWindow) private var openWindow
   @State private var latest = true
   @State private var raw = false
   @State private var fullSize: NSRect?
@@ -380,6 +396,7 @@ struct MainView: View {
           HStack {
             Text("新しい記録").font(.system(size: 25, weight: .bold))
             Spacer()
+            Button("デバッグモード…") { openWindow(id: "debug") }.disabled(s.installingUpdate)
             Button("デモを試す") { s.showDemo() }.disabled(s.locked)
             Button("過去の記録") {
               history = s.archives()

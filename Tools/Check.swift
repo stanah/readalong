@@ -23,7 +23,8 @@ import Foundation
       let app = folder.appendingPathComponent("Readalong.app")
       let checked = try Upgrade.info(app)
       guard checked.version == release.version, checked.build == release.build,
-        fs.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/ReadalongASR").path)
+        fs.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/ReadalongASR").path),
+        checked.build < 9 || fs.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/ReadalongCapture").path)
       else { throw Problem("配布版の内容が一致しません。") }
       _ = try child.run(
         "/usr/bin/codesign", ["--verify", "--strict", "--deep", app.path], cwd: folder, local: true)

@@ -8,14 +8,14 @@
 <key>CFBundleExecutable</key><string>Readalong</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Readalong</string>
-<key>CFBundleVersion</key><string>8</string>
-<key>CFBundleShortVersionString</key><string>0.7.0</string>
+<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleShortVersionString</key><string>0.8.0</string>
 <key>CFBundleDevelopmentRegion</key><string>ja</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>マイクからの音声をこの Mac に記録し、ローカルで文字にします。</string>
-<key>NSScreenCaptureUsageDescription</key><string>Teams デスクトップ版の音声を取得します。画面の映像は保存しません。</string>
+<key>NSScreenCaptureUsageDescription</key><string>Teams デスクトップ版の音声を取得します。デバッグ記録では指定したウィンドウの映像をこのMacに保存します。</string>
 <key>NSAudioCaptureUsageDescription</key><string>Teams の音声をこの Mac に記録してローカルで文字にします。</string>
 </dict>
 </plist>

@@ -61,6 +61,7 @@ import SwiftUI
   @Published var selectedTab = 0
   @Published var mini = false
   @Published var demoStep = 0
+  @Published var debugBusy = false
   @Published var installingUpdate = false
   @Published var fetchingModel = false
   @Published var testing = false

@@ -66,7 +66,7 @@ struct Upgrade {
   private func verify(_ app: URL) throws {
     let next = try Self.info(app)
     guard next.version == release.version, next.build == release.build,
-      ["Readalong", "ReadalongASR"].allSatisfy({
+      ["Readalong", "ReadalongASR", "ReadalongCapture"].allSatisfy({
         fs.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/" + $0).path)
       })
     else { throw Problem("配布されたアプリと更新情報が一致しません。") }

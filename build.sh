@@ -9,6 +9,8 @@ mkdir -p "$target/Contents/MacOS" "$target/Contents/Resources" "$work/App.iconse
 cp Info.plist "$target/Contents/Info.plist"
 cp LICENSE "$target/Contents/Resources/LICENSE.txt"
 cache="${CLANG_MODULE_CACHE_PATH:-$work/cache}"
+/usr/bin/xcrun swiftc -module-cache-path "$cache" -parse-as-library -swift-version 5 -target arm64-apple-macosx15.0 -whole-module-optimization Sources/{Records,ModelCatalog,MeetingContext,Audio,Resident,SpeechGate,DebugTimeline}.swift Tools/DebugCapture.swift Tools/DebugJPEG.swift -o "$target/Contents/MacOS/ReadalongCapture"
+/usr/bin/codesign --force --sign - "$target/Contents/MacOS/ReadalongCapture"
 /usr/bin/xcrun swiftc -module-cache-path "$cache" -parse-as-library -swift-version 5 -target arm64-apple-macosx15.0 -whole-module-optimization -module-name Readalong Sources/*.swift -o "$work/Readalong"
 cp "$work/Readalong" "$target/Contents/MacOS/Readalong"
 /usr/bin/xcrun swift -module-cache-path "$cache" Icon.swift "$work/App.iconset" "$target/Contents/Resources/Readalong.icns"

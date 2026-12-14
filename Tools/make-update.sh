@@ -32,10 +32,11 @@ plist="$app/Contents/Info.plist"
 if [[ -n "$(find "$app" -type l -print -quit)" ||
       "$(plutil -extract CFBundleIdentifier raw "$plist")" != dev.stanah.readalong ||
       "$(plutil -extract CFBundleExecutable raw "$plist")" != Readalong ||
-      ! -x "$app/Contents/MacOS/Readalong" || ! -x "$app/Contents/MacOS/ReadalongASR" ]]; then
+      ! -x "$app/Contents/MacOS/Readalong" || ! -x "$app/Contents/MacOS/ReadalongCapture" || ! -x "$app/Contents/MacOS/ReadalongASR" ]]; then
   echo 'Readalong のアプリ本体または音声認識ヘルパーを確認してください。' >&2
   exit 1
 fi
+codesign --verify --strict "$app/Contents/MacOS/ReadalongCapture"
 codesign --verify --strict "$app/Contents/MacOS/ReadalongASR"
 codesign --verify --strict --deep "$app"
 build="$(plutil -extract CFBundleVersion raw "$plist")"
@@ -50,6 +51,7 @@ cmp "$root/LICENSE" "$app/Contents/Resources/LICENSE.txt"
   files=(
     Readalong.app/Contents/Info.plist
     Readalong.app/Contents/MacOS/Readalong
+    Readalong.app/Contents/MacOS/ReadalongCapture
     Readalong.app/Contents/MacOS/ReadalongASR
     Readalong.app/Contents/Resources/LICENSE.txt
     Readalong.app/Contents/Resources/Readalong.icns
