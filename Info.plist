@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleName</key><string>Readalong</string>
+<key>CFBundleDisplayName</key><string>Readalong</string>
+<key>CFBundleIdentifier</key><string>dev.stanah.readalong</string>
+<key>CFBundleExecutable</key><string>Readalong</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>Readalong</string>
+<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>0.6.0</string>
+<key>CFBundleDevelopmentRegion</key><string>ja</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>マイクからの音声をこの Mac に記録し、ローカルで文字にします。</string>
+<key>NSScreenCaptureUsageDescription</key><string>Teams デスクトップ版の音声を取得します。画面の映像は保存しません。</string>
+<key>NSAudioCaptureUsageDescription</key><string>Teams の音声をこの Mac に記録してローカルで文字にします。</string>
+</dict>
+</plist>

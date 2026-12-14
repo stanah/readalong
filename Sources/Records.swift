@@ -1,0 +1,296 @@
+import Foundation
+
+let fs = Foundation.FileManager()
+let home = fs.homeDirectoryForCurrentUser
+let sessions = home.appendingPathComponent(
+  "Library/Application Support/Readalong/Sessions", isDirectory: true)
+func stamp(_ t: Double) -> String {
+  let x = max(0, Int(t))
+  return x >= 3600
+    ? String(format: "%d:%02d:%02d", x / 3600, x / 60 % 60, x % 60)
+    : String(format: "%02d:%02d", x / 60, x % 60)
+}
+struct Problem: LocalizedError {
+  let errorDescription: String?
+  init(_ message: String) { errorDescription = message }
+}
+func privateFolder(_ url: URL) throws {
+  try fs.createDirectory(
+    at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+}
+func put(_ text: String, _ url: URL) throws {
+  try Data(text.utf8).write(to: url, options: .atomic)
+  try fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+}
+func append<T: Encodable>(_ item: T, _ url: URL) throws {
+  var data = try JSONEncoder().encode(item)
+  data.append(10)
+  if !fs.fileExists(atPath: url.path) {
+    guard fs.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+    else { throw Problem("記録ファイルを作成できません。") }
+  }
+  let file = try FileHandle(forWritingTo: url)
+  defer { try? file.close() }
+  try file.seekToEnd()
+  try file.write(contentsOf: data)
+}
+func readRows<T: Decodable>(_ url: URL) throws -> [T] {
+  if !fs.fileExists(atPath: url.path) { return [] }
+  return try Data(contentsOf: url).split(separator: 10).map {
+    try JSONDecoder().decode(T.self, from: Data($0))
+  }
+}
+enum Track: String, Codable, CaseIterable {
+  case teams, mic
+  var name: String { self == .teams ? "Teams" : "マイク" }
+}
+struct Clip: Codable {
+  var file: String
+  var track: Track
+  var start: Double
+  var duration: Double
+  var hz: Double
+  var channels: Int
+  var peak: Float
+}
+struct Utterance: Codable, Identifiable {
+  var id = UUID()
+  var at: Double
+  var until: Double
+  var track: Track
+  var text: String
+  var line: String { "[\(stamp(at))] \(track.name)　\(text)" }
+}
+struct Advice: Codable, Identifiable {
+  var id = UUID()
+  var at: Double
+  var kind: String
+  var text: String
+  var quote: String = ""
+  var question: String = ""
+  var location: String = ""
+  var source: String = ""
+  var model: String = ""
+  var coveredIDs: [UUID]? = nil
+  var title: String {
+    switch kind {
+    case "correction": return "注意 · 前提や資料との相違"
+    case "check": return "要確認"
+    case "summary": return "書記ノート"
+    default: return "アシスト"
+    }
+  }
+}
+struct Session {
+  let dir: URL
+  var transcript: URL { dir.appendingPathComponent("transcript.jsonl") }
+  var log: URL { dir.appendingPathComponent("analysis.jsonl") }
+  var index: URL { dir.appendingPathComponent("tracks.jsonl") }
+  var md: URL { dir.appendingPathComponent("notes.md") }
+  init(dir: URL) { self.dir = dir }
+  static func make(in parent: URL = sessions) throws -> Session {
+    try privateFolder(parent)
+    let format = DateFormatter()
+    format.dateFormat = "yyyyMMdd-HHmmss"
+    let folder = parent.appendingPathComponent(
+      format.string(from: Date()) + "-" + UUID().uuidString.prefix(6))
+    try privateFolder(folder)
+    var u = folder
+    var props = URLResourceValues()
+    props.isExcludedFromBackup = true
+    try u.setResourceValues(props)
+    let s = Session(dir: folder)
+    try put(
+      "Readalong\n" + ISO8601DateFormatter().string(from: Date())
+        + "\ntracks.jsonl · start/duration in seconds, measured from capture start (including pauses)\n",
+      folder.appendingPathComponent("session.txt"))
+    return s
+  }
+  func notes(_ turns: [Utterance], _ analysis: [Advice]) throws {
+    var out = "# Readalong · \(dir.lastPathComponent)\n"
+    let context = try loadContext()
+    if !context.name.isEmpty { out += "\n会議名　" + context.name + "\n" }
+    if !context.brief.isEmpty {
+      out += "\n## 事前メモ\n\n" + context.lines.map { "> " + $0 }.joined(separator: "\n") + "\n"
+    }
+    if !context.folders.isEmpty {
+      out += "\n## 参照フォルダの設定\n\n"
+      for (i, path) in context.folders.enumerated() {
+        out += "\(i + 1). \(URL(fileURLWithPath: path).lastPathComponent)\n"
+      }
+    }
+    for entry in analysis {
+      out += "\n## \(stamp(entry.at))　\(entry.title) · \(entry.model)\n\n"
+      if !entry.question.isEmpty { out += entry.question + "\n\n" }
+      if !entry.quote.isEmpty { out += "> " + entry.quote + "\n\n" }
+      out += entry.text + "\n"
+      if !entry.location.isEmpty { out += "\n" + entry.location + "\n\n    " + entry.source + "\n" }
+    }
+    out += "\n## 文字起こし\n\n"
+    for t in turns { out += "- " + t.line + "\n" }
+    try put(out, md)
+  }
+}
+struct Options {
+  var whisper = "/opt/homebrew/bin/whisper-cli"
+  var model = home.appendingPathComponent(
+    "Library/Application Support/Amical/models/ggml-large-v3-turbo.bin"
+  ).path
+  var claude = home.appendingPathComponent(".local/bin/claude").path
+  var scribe = "haiku"
+  var assist = "sonnet"
+  var language = "ja"
+  var japaneseOnly: Bool {
+    URL(fileURLWithPath: model).lastPathComponent.lowercased().contains("kotoba-whisper")
+  }
+  mutating func selectSpeechModel(_ url: URL) {
+    model = url.standardizedFileURL.path
+    if japaneseOnly { language = "ja" }
+  }
+  var microphone = true
+  var teams = true
+  var hasInput: Bool { teams || microphone }
+  var inputName: String {
+    if teams { return microphone ? "Teams ＋ マイク" : "Teams のみ" }
+    return microphone ? "マイクのみ" : "入力未選択"
+  }
+  var inputNotice: String {
+    switch (teams, microphone) {
+    case (true, true): return "Teams の通話音声・通知音とマイクを別々に記録します。Teams でミュート中もマイクを記録します。"
+    case (true, false): return "Teams の通話音声と通知音を記録します。マイクは使用しません。"
+    case (false, true): return "Mac の既定のマイクだけを記録します。Teams を開く必要はありません。"
+    case (false, false): return "記録する音声を選んでください。"
+    }
+  }
+  func includes(_ track: Track) -> Bool { track == .mic ? microphone : teams }
+  var interval = 30
+  var vocabulary = ""
+  var cpu = false
+  var speechTitle: String {
+    guard fs.isReadableFile(atPath: model) else { return "モデル未選択" }
+    return SpeechModel.entry(model)?.name ?? URL(fileURLWithPath: model).lastPathComponent
+  }
+  var audioValid: Bool {
+    fs.isExecutableFile(atPath: whisper) && fs.isReadableFile(atPath: model)
+      && model.lowercased().hasSuffix(".bin")
+  }
+  static func read() -> Options {
+    let d = UserDefaults.standard
+    var o = Options()
+    o.model = d.string(forKey: "model") ?? o.model
+    if !fs.isReadableFile(atPath: o.model), let spec = SpeechModel.entry(o.model),
+      let replacement = ModelLibrary().locate(
+        spec, selected: o.model, other: d.stringArray(forKey: "speechModelPaths") ?? [])
+    {
+      o.selectSpeechModel(replacement)
+    }
+    o.scribe = d.string(forKey: "scribe") ?? o.scribe
+    o.assist = d.string(forKey: "assist") ?? o.assist
+    o.claude = d.string(forKey: "claude") ?? o.claude
+    o.language = o.japaneseOnly ? "ja" : (d.string(forKey: "language") ?? o.language)
+    let previous = (d.object(forKey: "interval") as? Int) ?? 90
+    let interval = (d.object(forKey: "intervalV3") as? Int) ?? (previous == 90 ? 30 : previous)
+    o.interval = interval == 0 ? 0 : min(300, max(15, interval))
+    o.vocabulary = d.string(forKey: "vocabulary") ?? ""
+    o.teams = (d.object(forKey: "teams") as? Bool) ?? true
+    o.microphone = (d.object(forKey: "mic") as? Bool) ?? true
+    o.cpu = d.bool(forKey: "cpu")
+    return o
+  }
+  func save() {
+    let d = UserDefaults.standard
+    for (k, v) in [
+      "model": model, "scribe": scribe, "assist": assist, "language": language,
+      "claude": claude,
+    ] { d.set(v, forKey: k) }
+    d.set(interval, forKey: "intervalV3")
+    d.set(vocabulary, forKey: "vocabulary")
+    d.set(teams, forKey: "teams")
+    d.set(microphone, forKey: "mic")
+    d.set(cpu, forKey: "cpu")
+  }
+}
+final class Child: @unchecked Sendable {
+  private let lock = NSLock()
+  private var current: Process?
+  private var cancelled = false
+  var isCancelled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelled
+  }
+  func cancel() {
+    lock.lock()
+    defer { lock.unlock() }
+    cancelled = true
+    if let p = current, p.isRunning { p.terminate() }
+  }
+  func run(
+    _ program: String, _ arguments: [String], cwd: URL, stdin: String = "", seconds: Double = 120,
+    local: Bool = false
+  ) throws -> Data {
+    let out = fs.temporaryDirectory.appendingPathComponent("Readalong-" + UUID().uuidString)
+    try privateFolder(out)
+    defer { try? fs.removeItem(at: out) }
+    let input = out.appendingPathComponent("input")
+    let output = out.appendingPathComponent("output")
+    try put(stdin, input)
+    try put("", output)
+    let from = try FileHandle(forReadingFrom: input)
+    let to = try FileHandle(forWritingTo: output)
+    defer {
+      try? from.close()
+      try? to.close()
+    }
+    let p = Process()
+    let done = DispatchSemaphore(value: 0)
+    p.executableURL = URL(fileURLWithPath: program)
+    p.arguments = arguments
+    p.currentDirectoryURL = cwd
+    p.standardOutput = to
+    p.standardInput = from
+    p.standardError = FileHandle.nullDevice
+    var env = local ? [:] : ProcessInfo.processInfo.environment
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    env["HOME"] = home.path
+    env["TMPDIR"] = out.path
+    env["LANG"] = "en_US.UTF-8"
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    env["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] = "1"
+    p.environment = env
+    p.terminationHandler = { _ in done.signal() }
+    lock.lock()
+    if cancelled {
+      lock.unlock()
+      throw CancellationError()
+    }
+    do {
+      try p.run()
+      current = p
+      lock.unlock()
+    } catch {
+      lock.unlock()
+      throw error
+    }
+    defer {
+      lock.lock()
+      current = nil
+      lock.unlock()
+    }
+    if done.wait(timeout: .now() + seconds) == .timedOut {
+      if p.isRunning { p.terminate() }
+      if done.wait(timeout: .now() + 2) == .timedOut, p.isRunning {
+        kill(p.processIdentifier, SIGKILL)
+      }
+      throw Problem("処理がタイムアウトしました。")
+    }
+    guard p.terminationStatus == 0 else {
+      throw Problem(
+        "\(URL(fileURLWithPath:program).lastPathComponent) が終了コード \(p.terminationStatus) を返しました。")
+    }
+    guard (try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) < 8_000_000 else {
+      throw Problem("出力が大きすぎます。")
+    }
+    return try Data(contentsOf: output)
+  }
+}

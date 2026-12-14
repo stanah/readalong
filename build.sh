@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+target="$work/Readalong.app"
+mkdir -p "$target/Contents/MacOS" "$target/Contents/Resources" "$work/App.iconset"
+/bin/bash Engine/build.sh "$target/Contents/MacOS/ReadalongASR"
+cp Info.plist "$target/Contents/Info.plist"
+cp LICENSE "$target/Contents/Resources/LICENSE.txt"
+cache="${CLANG_MODULE_CACHE_PATH:-$work/cache}"
+/usr/bin/xcrun swiftc -module-cache-path "$cache" -parse-as-library -swift-version 5 -target arm64-apple-macosx15.0 -whole-module-optimization -module-name Readalong Sources/*.swift -o "$work/Readalong"
+cp "$work/Readalong" "$target/Contents/MacOS/Readalong"
+/usr/bin/xcrun swift -module-cache-path "$cache" Icon.swift "$work/App.iconset" "$target/Contents/Resources/Readalong.icns"
+/usr/bin/codesign --force --sign - "$target"
+/usr/bin/codesign --verify --strict --deep "$target"
+destination="${1:-$PWD/Readalong.app}"
+/usr/bin/ditto --noextattr --norsrc "$target" "$destination"
+/usr/bin/codesign --verify "$destination"
+echo "$destination"
