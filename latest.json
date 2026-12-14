@@ -1,6 +1,6 @@
 {
-  "build" : 7,
-  "sha256" : "59c9b226edeb30f1fa7d02bb567da4964c6fe18e5aeb76d0093c3cb8ba275f25",
-  "signature" : "Ma8sDikd+RDHe4CqKLnXu1j+f6O3h3W32JWZKUYsooXApsh60L1FvCMPMnenwWl4asvcZ9wo\/mgraSSXFCC4Cw==",
-  "version" : "0.6.0"
+  "build" : 16,
+  "sha256" : "1c90c69fb1ff152a4095e24bafaed6d9700dbc17371289ea9e473b61a2eb0eaa",
+  "signature" : "iZ6qUVsZN5jf\/XGAwTWhgmJw6+w\/38om1i5j8lmi0oTC8OsEdpIxDWi0U+JVXWtSFkEypvvABqrxU73TzCLiBg==",
+  "version" : "0.11.2"
 }
