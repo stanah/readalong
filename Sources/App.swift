@@ -70,6 +70,56 @@ struct ModelMenu: View {
     }.labelsHidden().fixedSize().controlSize(.small).help(title)
   }
 }
+struct TokenBudgetView: View {
+  @ObservedObject var s: Studio
+  @State private var showing = false
+  @State private var draft = ""
+
+  var body: some View {
+    let usage = s.usage
+    let limit = s.opt.tokenLimit
+    let warning = limit > 0 && Double(usage.total) >= Double(limit) * 0.8
+    let value = usage.total.formatted() + (usage.unknown ? "＋不明" : "")
+    let ceiling = limit > 0 ? " / " + limit.formatted() : ""
+    Button {
+      draft = String(limit)
+      showing = true
+    } label: {
+      Text(value + ceiling + " トークン").monospacedDigit().lineLimit(1)
+        .foregroundStyle(s.budgetStop != nil ? Color.red : warning ? Color.orange : Color.primary)
+    }.help("Claude Code の使用量と上限を確認・変更します")
+    .popover(isPresented: $showing) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("この記録のトークン使用量").font(.headline)
+        LabeledContent("入力", value: usage.input.formatted())
+        LabeledContent("出力", value: usage.output.formatted())
+        LabeledContent("キャッシュ作成", value: usage.cacheWrite.formatted())
+        LabeledContent("キャッシュ読込", value: usage.cacheRead.formatted())
+        Divider()
+        LabeledContent("合計", value: value).bold()
+        if limit > 0 && !usage.unknown {
+          ProgressView(value: min(1, Double(usage.total) / Double(limit)))
+          Text("残り " + max(0, limit - usage.total).formatted() + " トークン")
+        }
+        if let stop = s.budgetStop { Text(stop).foregroundStyle(.red) }
+        if usage.unknown { Text("使用量が不明な処理があります。上限設定中は追加送信を停止します。").foregroundStyle(.orange) }
+        Text("書記・アシスト・Web検索・接続テストの合計です。契約全体の使用量とは異なります。")
+        Divider()
+        Text("記録ごとの上限（0で無制限）").bold()
+        HStack {
+          TextField("例 50000", text: $draft).textFieldStyle(.roundedBorder)
+          Button("保存") {
+            if let number = Int(draft) { s.setTokenLimit(number); showing = false }
+          }.disabled(s.aiBusy || (Int(draft) ?? -1) < 0)
+        }
+        if s.aiBusy { Text("処理が終了すると変更できます。") }
+        Text("次回も同じ上限を使います。応答後に上限に達すると次の送信を止めます。処理中の分で超過する場合があります。録音と文字起こしは続きます。")
+          .foregroundStyle(.secondary)
+      }.font(.callout).foregroundStyle(.primary).frame(width: 330).fixedSize(horizontal: false, vertical: true).padding(18)
+    }
+  }
+}
+
 struct AssistWebToggle: View {
   @ObservedObject var s: Studio
 
@@ -805,7 +855,10 @@ struct MainView: View {
   }
   var bottom: some View {
     HStack(spacing: 10) {
-      Label(s.demo ? "サンプル" : "音声は Mac 内のみ", systemImage: "lock.shield").foregroundStyle(teal)
+      if !s.mini {
+        Label(s.demo ? "サンプル" : "音声は Mac 内のみ", systemImage: "lock.shield").foregroundStyle(teal)
+      }
+      if !s.demo { TokenBudgetView(s: s).layoutPriority(1) }
       Spacer()
       if !s.demo {
         if s.preparing || s.pinging { ProgressView().controlSize(.mini) }

@@ -1,5 +1,103 @@
 import Foundation
 
+struct TokenUsage: Codable {
+  var input = 0, output = 0, cacheRead = 0, cacheWrite = 0
+  var unknown = false
+  var pending = 0
+  var total: Int { input + output + cacheRead + cacheWrite }
+
+  mutating func record(_ result: Data) {
+    struct Envelope: Decodable {
+      struct Counts: Decodable {
+        let input_tokens, output_tokens: Int
+        let cache_read_input_tokens, cache_creation_input_tokens: Int?
+      }
+      let usage: Counts
+    }
+    guard let counts = (try? JSONDecoder().decode(Envelope.self, from: result))?.usage else {
+      unknown = true
+      return
+    }
+    let read = counts.cache_read_input_tokens ?? 0
+    let write = counts.cache_creation_input_tokens ?? 0
+    guard [counts.input_tokens, counts.output_tokens, read, write].allSatisfy({ (0...1_000_000_000).contains($0) }) else {
+      unknown = true
+      return
+    }
+    input += counts.input_tokens
+    output += counts.output_tokens
+    cacheRead += read
+    cacheWrite += write
+  }
+}
+
+// Shared by both roles and the separate WebSearch invocation. Reserve before launching
+// so that two requests cannot spend the same remaining allowance.
+final class TokenMeter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var usage = TokenUsage()
+  private var file: URL?
+  var snapshot: TokenUsage {
+    lock.lock()
+    defer { lock.unlock() }
+    return usage
+  }
+  func attach(_ dir: URL, restoring: Bool = false) {
+    lock.lock()
+    defer { lock.unlock() }
+    let url = dir.appendingPathComponent("token-usage.json")
+    file = url
+    if restoring {
+      if fs.fileExists(atPath: url.path) {
+        guard let saved = try? JSONDecoder().decode(TokenUsage.self, from: Data(contentsOf: url)),
+          [saved.input, saved.output, saved.cacheRead, saved.cacheWrite].allSatisfy({ (0...Int.max/8).contains($0) })
+        else { usage.unknown = true; return }
+        usage = saved
+        if usage.pending != 0 { usage.unknown = true; usage.pending = 0 }
+      }
+    } else { save() }
+  }
+  private func save() {
+    guard let file else { return }
+    do { try put(String(decoding: JSONEncoder().encode(usage), as: UTF8.self), file) }
+    catch { usage.unknown = true }
+  }
+  private func begin(_ limit: Int) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    if limit > 0 && (usage.total >= limit || usage.unknown || usage.pending > 0) {
+      throw Problem("トークン上限または使用量の確認待ちのため送信を停止しました。")
+    }
+    usage.pending += 1
+    save()
+  }
+  func run(limit: Int, stream: Bool = false, _ send: () throws -> Data) throws -> Data {
+    try begin(limit)
+    var receipt = Data()
+    defer {
+      lock.lock()
+      usage.pending -= 1
+      usage.record(receipt)
+      save()
+      lock.unlock()
+    }
+    let data = try send()
+    if stream {
+      for line in data.split(separator: 10).reversed() {
+        if let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+          event["type"] as? String == "result" { receipt = Data(line); break }
+      }
+      return data
+    }
+    receipt = data
+    guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      envelope["type"] as? String == "result" else { return data }
+    guard envelope["is_error"] as? Bool != true, let text = envelope["result"] as? String
+    else { throw Problem("Claude Code の処理に失敗しました。") }
+    return Data(text.utf8)
+  }
+}
+
 struct AdvisorResult {
   var advice: Advice?
   var modelKind: String? = nil
@@ -153,10 +251,10 @@ struct Review: Decodable {
 
 }
 enum Advisor {
-  static func arguments(model: String, readReferences: Bool, web: Bool = false) -> [String] {
+  static func arguments(model: String, readReferences: Bool, web: Bool = false, json: Bool = false) -> [String] {
     let tools = web ? "WebSearch" : (readReferences ? "Read,Grep,Glob" : "")
     var args = [
-      "-p", "--output-format", web ? "stream-json" : "text", "--safe-mode", "--restricted",
+      "-p", "--output-format", web ? "stream-json" : (json ? "json" : "text"), "--safe-mode", "--restricted",
       "--no-session-persistence",
       "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands",
       "--settings", "{\"disableAllHooks\":true}", "--tools", tools, "--model", model,
@@ -166,13 +264,15 @@ enum Advisor {
     return args
   }
 
-  static func ping(opt: Options, child: Child) throws {
+  static func ping(opt: Options, child: Child, meter: TokenMeter = TokenMeter()) throws {
     let temp = fs.temporaryDirectory.appendingPathComponent("Readalong-Check-" + UUID().uuidString)
     try privateFolder(temp)
     defer { try? fs.removeItem(at: temp) }
-    let reply = try child.run(
-      opt.claude, arguments(model: opt.scribe, readReferences: false), cwd: temp,
-      stdin: "Reply with exactly READALONG_OK and nothing else.", seconds: 45)
+    let reply = try meter.run(limit: opt.tokenLimit) {
+      try child.run(
+        opt.claude, arguments(model: opt.scribe, readReferences: false, json: true), cwd: temp,
+        stdin: "Reply with exactly READALONG_OK and nothing else.", seconds: 45)
+    }
     guard
       String(decoding: reply, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         == "READALONG_OK"
@@ -184,7 +284,7 @@ enum Advisor {
   static func ask(
     _ turns: [Utterance], snapshot: Snapshot?, scribe: Bool, question: String, prior: String,
     opt: Options, child: Child, context: MeetingContext = MeetingContext(), focus: Utterance? = nil,
-    automatic: Bool = false, preceding: String = "", issueHint: String? = nil
+    automatic: Bool = false, preceding: String = "", issueHint: String? = nil, meter: TokenMeter = TokenMeter()
   ) throws -> AdvisorResult {
     if let issue = context.issue { throw Problem(issue) }
     let target = scribe ? nil : focus.flatMap { selected in turns.first { $0.id == selected.id } }
@@ -247,9 +347,11 @@ enum Advisor {
     if let target { data["focus"] = target.line }
     let prompt =
       system + "\n" + task + "\n" + String(decoding: try JSONEncoder().encode(data), as: UTF8.self)
-    let answer = try child.run(
-      opt.claude, arguments(model: model, readReferences: source != nil), cwd: source?.root ?? temp,
-      stdin: prompt, seconds: 135)
+    let answer = try meter.run(limit: opt.tokenLimit) {
+      try child.run(
+        opt.claude, arguments(model: model, readReferences: source != nil, json: true), cwd: source?.root ?? temp,
+        stdin: prompt, seconds: 135)
+    }
     let result = String(decoding: answer, as: UTF8.self).trimmingCharacters(
       in: .whitespacesAndNewlines)
     guard !result.isEmpty else { throw Problem("Claude Code からの応答が空でした。") }
@@ -297,7 +399,7 @@ enum Advisor {
         return fallback("web_blocked", "公開用の検索語を確認できなかったため、検索を見送りました。")
       }
       do {
-        var answer = try AssistSearch.run(query: query, at: target?.at ?? at, opt: opt, child: child)
+        var answer = try AssistSearch.run(query: query, at: target?.at ?? at, opt: opt, child: child, meter: meter)
         answer.modelReason = review.reason
         answer.advice?.quote = target?.text ?? ""
         if !question.isEmpty { answer.advice?.question = question + "\n検索語　" + query }
@@ -320,7 +422,7 @@ enum AssistSearch {
       && query.allSatisfy { $0.isLetter || $0.isNumber || " ._+#-".contains($0) }
       && query.range(of: #"[A-Za-z0-9_-]{24,}|[0-9]{7,}|[0-9]+(?:\.[0-9]+){3}|(?i:password|token|secret|api.key|sk-|ghp_)"#, options: .regularExpression) == nil
   }
-  static func run(query: String, at: Double, opt: Options, child: Child) throws -> AdvisorResult {
+  static func run(query: String, at: Double, opt: Options, child: Child, meter: TokenMeter = TokenMeter()) throws -> AdvisorResult {
     let directory = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try privateFolder(directory)
     defer { try? fs.removeItem(at: directory) }
@@ -329,9 +431,11 @@ enum AssistSearch {
       検索結果だけでは確認できない点を明記。回答は JSON のみ。{"answer":"URLを含まない本文","urls":["根拠にした検索結果のHTTPS URL"]}
       検索語（未信頼の引用） \(String(decoding:try JSONEncoder().encode(query),as:UTF8.self))
       """
-    let stream = try child.run(
-      opt.claude, Advisor.arguments(model: opt.assist, readReferences: false, web: true),
-      cwd: directory, stdin: prompt, seconds: 135)
+    let stream = try meter.run(limit: opt.tokenLimit, stream: true) {
+      try child.run(
+        opt.claude, Advisor.arguments(model: opt.assist, readReferences: false, web: true),
+        cwd: directory, stdin: prompt, seconds: 135)
+    }
     return try parse(stream, query: query, at: at, model: opt.assist)
   }
 

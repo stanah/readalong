@@ -241,6 +241,7 @@ struct Options {
     }
   }
   func includes(_ track: Track) -> Bool { track == .mic ? microphone : teams }
+  var tokenLimit = 0
   var webSearch = false
   var interval = 30
   var vocabulary = ""
@@ -270,6 +271,7 @@ struct Options {
     o.assist = d.string(forKey: "assist") ?? o.assist
     o.claude = d.string(forKey: "claude") ?? o.claude
     o.language = o.japaneseOnly ? "ja" : (d.string(forKey: "language") ?? o.language)
+    o.tokenLimit = max(0, d.integer(forKey: "tokenLimit"))
     o.webSearch = d.bool(forKey: "assistWebSearch")
     let previous = (d.object(forKey: "interval") as? Int) ?? 90
     let interval = (d.object(forKey: "intervalV3") as? Int) ?? (previous == 90 ? 30 : previous)
@@ -286,6 +288,7 @@ struct Options {
       "model": model, "scribe": scribe, "assist": assist, "language": language,
       "claude": claude,
     ] { d.set(v, forKey: k) }
+    d.set(tokenLimit, forKey: "tokenLimit")
     d.set(webSearch, forKey: "assistWebSearch")
     d.set(interval, forKey: "intervalV3")
     d.set(vocabulary, forKey: "vocabulary")

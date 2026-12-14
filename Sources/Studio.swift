@@ -26,6 +26,21 @@ import SwiftUI
   }
 
   @Published var opt = Options.read()
+  private var meter = TokenMeter()
+  var usage: TokenUsage { meter.snapshot }
+  var budgetStop: String? {
+    guard opt.tokenLimit > 0 else { return nil }
+    let counts = usage
+    if counts.total >= opt.tokenLimit { return "上限到達 · AI停止" }
+    if counts.unknown { return "使用量不明 · AI停止" }
+    return nil
+  }
+  var aiBusy: Bool { writing || checking || pinging || usage.pending > 0 }
+  func setTokenLimit(_ limit: Int) {
+    guard !aiBusy, limit >= 0 else { return }
+    opt.tokenLimit = limit
+    UserDefaults.standard.set(limit, forKey: "tokenLimit")
+  }
   @Published var draft = MeetingContext()
   @Published private(set) var fixedContext: MeetingContext?
   var context: MeetingContext { fixedContext ?? draft }
@@ -113,6 +128,7 @@ import SwiftUI
   var connectionStatus: String {
     if demo { return "デモ" }
     if !enabled { return "オフ" }
+    if let budgetStop { return budgetStop }
     if preparing { return "資料を準備中" }
     if pinging { return "接続確認中" }
     if checking || writing { return "応答待ち" }
@@ -135,6 +151,7 @@ import SwiftUI
   var scribeStatus: String {
     if demo { return "デモ · ここまで要約で更新" }
     if !enabled { return "Claude Code オフ" }
+    if let budgetStop { return budgetStop }
     if preparing { return "資料を準備中" }
     if writing { return "話題ごとに要約中" }
     if failedNotes > 0 { return noteResult }
@@ -149,6 +166,7 @@ import SwiftUI
   var assistStatus: String {
     if demo { return "デモ · 回答例" }
     if !enabled { return "Claude Code オフ" }
+    if let budgetStop { return budgetStop }
     if preparing { return "資料を準備中" }
     if checking {
       if !automaticReader { return "入力した質問を確認中" }
@@ -195,7 +213,7 @@ import SwiftUI
       || testing || pinging || finishingAI
   }
   private var finishingAI: Bool {
-    guard state == .review, enabled else { return false }
+    guard state == .review, enabled, budgetStop == nil else { return false }
     return (opt.interval > 0 && !autoNotes.isEmpty && noteRetry != .distantFuture)
       || (liveChecks && queue.pending > 0 && checkRetry != .distantFuture)
   }
@@ -218,7 +236,7 @@ import SwiftUI
   }
   var demo: Bool { state == .demo }
   var latestNote: Advice? { results.last(where: { $0.kind == "summary" }) }
-  var isAIReady: Bool { demo || (enabled && !preparing) }
+  var isAIReady: Bool { demo || (enabled && !preparing && budgetStop == nil && (opt.tokenLimit == 0 || !aiBusy)) }
   var timerLabel: String {
     switch state {
     case .ready: return "開始前"
@@ -290,13 +308,15 @@ import SwiftUI
     guard isAIReady, !pinging, !demo, !inTransition else { return }
     let job = Child()
     let options = opt
+    let usageMeter = meter
     ping = job
     pinging = true
     aiError = ""
     Task {
       let response = await Task.detached(priority: .userInitiated) {
-        Result { try Advisor.ping(opt: options, child: job) }
+        Result { try Advisor.ping(opt: options, child: job, meter: usageMeter) }
       }.value
+      objectWillChange.send()
       guard ping === job else { return }
       pinging = false
       ping = nil
@@ -396,6 +416,7 @@ import SwiftUI
     clock?.cancel()
     clock = nil
     disconnect()
+    meter = TokenMeter()
     refinements = RefinementQueue()
     revisions = []
     turns = []
@@ -442,6 +463,7 @@ import SwiftUI
     do {
       let folder = try Session.make()
       session = folder
+      meter.attach(folder.dir)
       let token = generation
       let r = Recorder(
         session: folder,
@@ -629,6 +651,7 @@ import SwiftUI
       let messages: [Advice] = try readRows(archive.log)
       fixedContext = try archive.loadContext()
       session = archive
+      meter.attach(archive.dir, restoring: true)
       rejected = try readRows(archive.rejected)
       revisions = (try? readRows(archive.revisions)) ?? []
       turns = old.sorted { $0.at < $1.at }
@@ -668,6 +691,7 @@ import SwiftUI
     if !scribe && !automatic && q.isEmpty { return }
     let job = Child()
     let options = opt
+    let usageMeter = meter
     let references = snapshot
     let meeting = context
     let material: [Utterance]
@@ -743,9 +767,10 @@ import SwiftUI
             material, snapshot: references, scribe: scribe, question: q, prior: prior,
             opt: options,
             child: job, context: meeting, focus: focus, automatic: automatic, preceding: tail,
-            issueHint: plan?.issue)
+            issueHint: plan?.issue, meter: usageMeter)
         }
       }.value
+      objectWillChange.send()
       if scribe {
         guard writer === job else { return }
         writing = false

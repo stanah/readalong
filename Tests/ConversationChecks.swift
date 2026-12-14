@@ -241,6 +241,57 @@ enum ConversationChecks {
     }
     precondition(defaults.object(forKey: "model") == nil)
     print("PASS: web search preference persists both choices independently before recording")
+    let receipt = Data(#"{"type":"result","result":"OK","usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":20,"cache_read_input_tokens":65}}"#.utf8)
+    let meter = TokenMeter()
+    let usageFolder = try Session.make(in: root)
+    meter.attach(usageFolder.dir)
+    let body = try meter.run(limit: 150) { receipt }
+    precondition(String(decoding: body, as: UTF8.self) == "OK" && meter.snapshot.total == 100)
+    let webReceipt = Data("{\"type\":\"assistant\"}\n".utf8) + receipt
+    _ = try meter.run(limit: 150, stream: true) { webReceipt }
+    precondition(meter.snapshot.total == 200)
+    let restoredMeter = TokenMeter()
+    restoredMeter.attach(usageFolder.dir, restoring: true)
+    precondition(restoredMeter.snapshot.total == 200)
+    do {
+      _ = try restoredMeter.run(limit: 200) { preconditionFailure("sent after cap") }
+      preconditionFailure("limit ignored")
+    } catch {}
+    _ = try restoredMeter.run(limit: 0) { Data("unknown".utf8) }
+    precondition(restoredMeter.snapshot.unknown)
+    do {
+      _ = try restoredMeter.run(limit: 500) { preconditionFailure("sent with missing usage") }
+      preconditionFailure("unknown ignored")
+    } catch {}
+    print("PASS: token usage, cache, stream result, restore, cap and missing usage")
+    let budgetCLI = root.appendingPathComponent("budget-cli")
+    try put(#"""
+      #!/bin/sh
+      case "$*" in *WebSearch*) exit 91 ;; *"--output-format json"*) ;; *) exit 92 ;; esac
+      cat >/dev/null
+      cat <<'JSON'
+      {"type":"result","result":"{\"kind\":\"check\",\"reason\":\"needs_web\",\"searchQuery\":\"PUBLIC_QUERY\"}","usage":{"input_tokens":90,"output_tokens":10}}
+      JSON
+      """#, budgetCLI)
+    try fs.setAttributes([.posixPermissions: 0o700], ofItemAtPath: budgetCLI.path)
+    let capped = Studio()
+    capped.opt = Options()
+    capped.opt.claude = budgetCLI.path
+    capped.opt.webSearch = true
+    capped.opt.tokenLimit = 100
+    capped.session = try Session.make(in: root)
+    capped.state = .review
+    capped.toggleAI(true)
+    capped.question = "test"
+    capped.request(scribe: false)
+    for _ in 0..<200 where capped.checking { try await Task.sleep(nanoseconds: 20_000_000) }
+    precondition(capped.usage.total == 100 && !capped.usage.unknown && capped.budgetStop != nil)
+    capped.toggleAI(false)
+    capped.toggleAI(true)
+    precondition(!capped.isAIReady && !capped.locked)
+    capped.clear()
+    precondition(capped.usage.total == 0 && capped.opt.tokenLimit == 100)
+    print("PASS: cap prevents secondary web call and survives reconnect until a new recording")
     let webCLI = root.appendingPathComponent("web-fixture")
     try put(
       """
