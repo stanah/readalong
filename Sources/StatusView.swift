@@ -74,10 +74,11 @@ struct ConnectionTest: View {
 
 struct NotebookView: View {
   @ObservedObject var s: Studio
-  @State private var expanded = Set<String>()
+  @State private var selectedTitle: String?
 
   var body: some View {
     let outline = s.outline
+    let selected = outline.topics.first { $0.title == selectedTitle } ?? outline.topics.first
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
         Label("書記", systemImage: "note.text").font(.headline).foregroundStyle(.teal)
@@ -99,43 +100,47 @@ struct NotebookView: View {
           CopyText("書記ノートをすべてコピー", label: "全件コピー") { s.noteText }.fixedSize()
         }
       }.font(.caption)
-      if s.latestNote == nil {
-        Text(s.isAIReady ? "話題ごとに要点、決定、未解決事項をまとめます。" : "Claude Code をオンにすると要約できます。")
-          .font(.callout).foregroundStyle(.secondary)
-        Spacer(minLength: 0)
-      } else {
+      HSplitView {
         ScrollView {
-          LazyVStack(alignment: .leading, spacing: 10) {
+          LazyVStack(alignment: .leading, spacing: 8) {
+            if outline.topics.isEmpty { Text("話題一覧").foregroundStyle(.secondary) }
             ForEach(outline.topics) { topic in
-              Divider()
-              Button {
-                if !expanded.insert(topic.id).inserted { expanded.remove(topic.id) }
-              } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                  HStack {
-                    Image(systemName: expanded.contains(topic.id) ? "chevron.down" : "chevron.right")
-                      .foregroundStyle(.teal)
-                    Text(topic.title).fontWeight(.semibold)
-                    Spacer()
-                    if topic.issue?.isEmpty == false { Text("未解決").font(.caption).foregroundStyle(.orange) }
-                    if topic.decision?.isEmpty == false { Text("決定あり").font(.caption).foregroundStyle(.teal) }
-                  }
-                  Text(topic.point).fixedSize(horizontal: false, vertical: true)
-                }.contentShape(Rectangle())
-              }.buttonStyle(.plain)
-              if expanded.contains(topic.id) {
-                Text(topic.details.isEmpty ? topic.point : topic.details)
-                  .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                CopyText("この話題をコピー", label: "話題をコピー") { topic.markdown }
-              }
+              VStack(alignment: .leading, spacing: 5) {
+                Button { selectedTitle = topic.title } label: {
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text(topic.title).fontWeight(.semibold).lineLimit(2)
+                    Text(topic.point).font(.callout).lineLimit(2).foregroundStyle(.secondary)
+                  }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                HStack {
+                  Text(topic.issue?.isEmpty == false ? "未解決" : topic.action?.isEmpty == false ? "対応" : topic.decision?.isEmpty == false ? "決定" : "要点")
+                    .font(.caption).foregroundStyle(.teal)
+                  Spacer()
+                  Button("アシストへ") {
+                    selectedTitle = topic.title
+                    s.request(scribe: false, topic: topic)
+                  }.controlSize(.small).disabled(!s.isAIReady || s.checking || s.demo)
+                }
+              }.padding(6).background(Color.teal.opacity(selected?.id == topic.id ? 0.13 : 0))
+            }
+          }.padding(.trailing, 6)
+        }.frame(minWidth: 145, idealWidth: 210)
+        ScrollView {
+          VStack(alignment: .leading, spacing: 8) {
+            if let selected {
+              Text(selected.title).font(.headline)
+              Text(selected.point).textSelection(.enabled)
+              Text(selected.details).textSelection(.enabled)
+              CopyText("この話題をコピー", label: "話題をコピー") { selected.markdown }
+            } else if outline.legacy.isEmpty {
+              Text(s.isAIReady ? "要約すると最初の話題の詳細がここに表示されます。" : "Claude Code をオンにすると要約できます。").foregroundStyle(.secondary)
             }
             if !outline.legacy.isEmpty {
-              Divider()
               Text("以前の記録").font(.headline)
               Text(outline.legacy.joined(separator: "\n\n")).textSelection(.enabled)
             }
-          }.padding(.trailing, 4)
-        }
+          }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 8)
+        }.frame(minWidth: 160)
       }
     }.padding(.horizontal, 15).padding(.vertical, 12)
   }

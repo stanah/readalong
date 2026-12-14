@@ -444,12 +444,22 @@ struct WhisperResult: Decodable {
 }
 enum Transcriber {
   static func wave(_ original: URL, _ path: URL) throws {
+    try wave([original], path)
+  }
+  static func wave(_ originals: [URL], _ path: URL) throws {
+    guard let format = AVAudioFormat(
+      commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
+    else { throw Problem("WAV 形式を準備できません。") }
+    let file = try AVAudioFile(
+      forWriting: path, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
+    defer { file.close() }
+    for original in originals { try convert(original, into: file, target: format) }
+  }
+  private static func convert(_ original: URL, into file: AVAudioFile, target: AVAudioFormat) throws {
     let input = try AVAudioFile(forReading: original)
     let src = input.processingFormat
     guard input.length > 0, input.length < Int64(src.sampleRate * 30),
       let buffer = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: AVAudioFrameCount(input.length)),
-      let target = AVAudioFormat(
-        commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
       let converter = AVAudioConverter(from: src, to: target),
       let out = AVAudioPCMBuffer(
         pcmFormat: target,
@@ -469,10 +479,7 @@ enum Transcriber {
     }
     if let error { throw error }
     guard status != .error, out.frameLength > 0 else { throw Problem("音声のリサンプルに失敗しました。") }
-    let file = try AVAudioFile(
-      forWriting: path, settings: target.settings, commonFormat: .pcmFormatInt16, interleaved: true)
     try file.write(from: out)
-    file.close()
   }
   struct Batch {
     let turns: [Utterance]
@@ -480,7 +487,8 @@ enum Transcriber {
     var rejected: [Utterance] = []
     var filtered: Int { rejected.count }
   }
-  static func process(_ clip: Clip, session: Session, opt: Options, child: Child, engine: Resident)
+  static func process(_ clip: Clip, session: Session, opt: Options, child: Child, engine: Resident,
+    parts: [Clip] = [])
     throws -> Batch
   {
     let quiet = Batch(turns: [], backend: "無音")
@@ -490,7 +498,7 @@ enum Transcriber {
     try privateFolder(dir)
     defer { try? fs.removeItem(at: dir) }
     let input = dir.appendingPathComponent("speech.wav")
-    try wave(session.dir.appendingPathComponent(clip.file), input)
+    try wave((parts.isEmpty ? [clip] : parts).map { session.dir.appendingPathComponent($0.file) }, input)
     let gate = try SpeechGate.inspect(input)
     if gate.isQuiet { return quiet }
     if child.isCancelled { throw CancellationError() }
@@ -528,5 +536,39 @@ enum Transcriber {
       guard !opt.cpu, !child.isCancelled, !(error is CancellationError) else { throw error }
       return try decode(cpu: true)
     }
+  }
+}
+
+// Only refine adjacent speech on the same input. Never add a second set of events to the AI queue.
+struct SpeechWindow {
+  var parts = [Clip]()
+  var originals = [Utterance]()
+  var combined: Clip {
+    var clip = parts[0]
+    clip.duration = parts.last!.start + parts.last!.duration - clip.start
+    return clip
+  }
+}
+
+struct RefinementQueue {
+  private var open = [Track: SpeechWindow]()
+  var ready = [SpeechWindow]()
+  mutating func flush(_ track: Track) {
+    if let window = open.removeValue(forKey: track), window.parts.count > 1 {
+      ready.append(window)
+    }
+  }
+  mutating func add(_ clip: Clip, _ turns: [Utterance]) {
+    guard !turns.isEmpty else { flush(clip.track); return }
+    if let window = open[clip.track], let last = window.parts.last,
+      abs(last.start + last.duration - clip.start) > 0.15 ||
+      clip.start + clip.duration - window.parts[0].start > 26 {
+      flush(clip.track)
+    }
+    var window = open[clip.track] ?? SpeechWindow()
+    window.parts.append(clip)
+    window.originals += turns
+    open[clip.track] = window
+    if window.combined.duration >= 15 { flush(clip.track) }
   }
 }

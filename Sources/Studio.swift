@@ -34,7 +34,14 @@ import SwiftUI
   @Published var elapsed = 0.0
   @Published var session: Session?
   @Published var turns = [Utterance]() {
-    didSet { paragraphs = Utterance.paragraphs(turns) }
+    didSet { refreshTranscript() }
+  }
+  private var refinements = RefinementQueue()
+  private var revisions = [TranscriptRevision]()
+  private var revisedTurns = [Utterance]()
+  private func refreshTranscript() {
+    revisedTurns = TranscriptRevision.apply(revisions, to: turns)
+    paragraphs = Utterance.paragraphs(revisedTurns)
   }
   private(set) var paragraphs = [Utterance]()
   @Published var rejected = [Utterance]()
@@ -79,6 +86,7 @@ import SwiftUI
   @Published private var checkResult = ""
   @Published private var noteResult = ""
   @Published private var asrResult = ""
+  private var refining = false
   @Published private var currentClip: Clip?
   @Published private var queue = AssistQueue()
   private var automaticReader = false
@@ -117,7 +125,7 @@ import SwiftUI
       let wait = clips.reduce(0.0) { $0 + $1.duration }
       let backlog = wait > 0 ? " · 待ち音声 \(stamp(wait))" : ""
       let mode = engine.status.isEmpty ? (activeOpt.cpu ? "CPU" : "自動") : engine.status
-      return "\(mode) · \(clip.track.name) \(stamp(clip.start))〜 認識中 \(seconds)秒\(backlog)"
+      return "\(mode) · \(clip.track.name) \(stamp(clip.start))〜 \(refining ? "再認識中" : "速報を認識中") \(seconds)秒\(backlog)"
     }
     if state == .recording && asrResult.isEmpty { return "最初の区切り待ち · 発話後の間または約12秒で認識" }
     if state == .paused && asrResult.isEmpty { return "一時停止中" }
@@ -388,6 +396,8 @@ import SwiftUI
     clock?.cancel()
     clock = nil
     disconnect()
+    refinements = RefinementQueue()
+    revisions = []
     turns = []
     rejected = []
     chosen = nil
@@ -498,33 +508,55 @@ import SwiftUI
     pump()
   }
   func save() {
-    do { try session?.notes(turns, results) } catch { problem = error.localizedDescription }
+    do { try session?.notes(revisedTurns, results) } catch { problem = error.localizedDescription }
   }
   private func pump() {
-    pending = clips.count + (asr == nil ? 0 : 1)
+    if clips.isEmpty && (state == .review || state == .paused) {
+      for track in Track.allCases { refinements.flush(track) }
+    }
+    pending = clips.count + refinements.ready.count + (asr == nil ? 0 : 1)
     if pending == 0 && state == .review {
       engine.shutdown()
       tick()
       return
     }
-    guard let session, asr == nil, !clips.isEmpty else { return }
-    let clip = clips.removeFirst()
+    guard let session, asr == nil, pending > 0 else { return }
+    let window = clips.isEmpty ? refinements.ready.removeFirst() : nil
+    let clip = window?.combined ?? clips.removeFirst()
     let job = Child()
     let opts = activeOpt
     let decoder = engine
     asr = job
+    refining = window != nil
     currentClip = clip
     startedASR = Date()
     Task {
       let output = await Task.detached(priority: .userInitiated) {
         Result {
-          try Transcriber.process(clip, session: session, opt: opts, child: job, engine: decoder)
+          try Transcriber.process(clip, session: session, opt: opts, child: job, engine: decoder, parts: window?.parts ?? [])
         }
       }.value
       guard asr === job else { return }
       asr = nil
       currentClip = nil
       let seconds = Date().timeIntervalSince(startedASR)
+      if let window {
+        var status = "kept"
+        if case .success(let batch) = output,
+          let revision = TranscriptRevision(window.originals, batch.turns) {
+          do {
+            try append(revision, session.revisions)
+            revisions.append(revision)
+            refreshTranscript()
+            save()
+            status = "updated"
+          } catch { problem = error.localizedDescription }
+        }
+        log(Activity(stage: "asr.refine", result: status, at: clip.start, seconds: seconds))
+        asrResult = status == "updated" ? "再認識しました" : "速報を維持しました"
+        pump()
+        return
+      }
       switch output {
       case .failure(let e):
         asrFailures += 1
@@ -551,6 +583,7 @@ import SwiftUI
               count: batch.turns.count,
               backend: batch.backend, filtered: batch.filtered, track: clip.track.rawValue,
               duration: clip.duration, queue: clips.count))
+          refinements.add(clip, batch.turns)
           accept(batch.turns, clipStart: clip.start)
           if !batch.turns.isEmpty { save() }
         } catch { problem = error.localizedDescription }
@@ -561,6 +594,7 @@ import SwiftUI
   func cancelQueue() {
     guard state == .review else { return }
     clips.removeAll()
+    refinements = RefinementQueue()
     asr?.cancel()
     engine.shutdown()
     asr = nil
@@ -596,6 +630,7 @@ import SwiftUI
       fixedContext = try archive.loadContext()
       session = archive
       rejected = try readRows(archive.rejected)
+      revisions = (try? readRows(archive.revisions)) ?? []
       turns = old.sorted { $0.at < $1.at }
       results = messages
       let history: [Activity] =
@@ -619,8 +654,8 @@ import SwiftUI
         && fs.fileExists(atPath: $0.appendingPathComponent("tracks.jsonl").path)
     }.sorted { $0.lastPathComponent > $1.lastPathComponent }
   }
-  func request(scribe: Bool, automatic: Bool = false, webQuery: String? = nil) {
-    if webQuery != nil && (scribe || automatic || demo) { return }
+  func request(scribe: Bool, automatic: Bool = false, topic: MeetingTopic? = nil) {
+    if topic != nil && (scribe || automatic || demo) { return }
     guard isAIReady else { return }
     if demo {
       demoReply(scribe: scribe)
@@ -629,28 +664,29 @@ import SwiftUI
     guard let session, scribe ? !writing : !checking else { return }
     let q =
       automatic || scribe
-      ? "" : (webQuery ?? question).trimmingCharacters(in: .whitespacesAndNewlines)
+      ? "" : (topic.map { "「\($0.title)」の未解決事項に答え、次の確認手順を提案してください。" } ?? question).trimmingCharacters(in: .whitespacesAndNewlines)
     if !scribe && !automatic && q.isEmpty { return }
     let job = Child()
     let options = opt
     let references = snapshot
     let meeting = context
     let material: [Utterance]
+    let noteIDs = scribe ? turns.filter { !automatic || autoNotes.contains($0.id) }.map(\.id) : []
     let plan: AssistQueue.Plan?
     let focus: Utterance?
     // Manual notes may include earlier or restored turns. Keep them out of
     // the shared history used for subsequent automatic requests.
-    let prior =
+    let prior = topic?.markdown ?? (
       scribe && !automatic
       ? String(noteText.suffix(2400))
-      : (scribe || liveChecks ? memory.text : "")
+      : (scribe || liveChecks ? memory.text : ""))
     let tail = automatic && scribe ? preceding : ""
     let stage: String
     if scribe {
       focus = nil
       plan = nil
       stage = automatic ? "scribe.auto" : "scribe.manual"
-      material = automatic ? turns.filter { autoNotes.contains($0.id) } : turns
+      material = automatic ? TranscriptRevision.apply(revisions, to: turns.filter { autoNotes.contains($0.id) }) : revisedTurns
       guard !material.isEmpty else {
         noteResult = "発言待ち"
         return
@@ -673,16 +709,17 @@ import SwiftUI
         lastCheck = Date()
       } else {
         plan = nil
-        if webQuery != nil {
+        if topic != nil {
           focus = nil
           material = []
-          stage = "assist.web"
+          selectedTab = 0
+          stage = "assist.topic"
         } else {
           focus = selection
           if let focus, turns.first(where: { $0.id == focus.id })?.text != focus.text {
             material = [focus]
           } else {
-            material = focus.map { AssistQueue.nearby($0, in: turns) } ?? Array(turns.suffix(6))
+            material = focus.map { AssistQueue.nearby($0, in: turns) } ?? Array(revisedTurns.suffix(6))
           }
           stage = "assist.manual"
           question = ""
@@ -702,9 +739,6 @@ import SwiftUI
     Task {
       let response = await Task.detached(priority: .userInitiated) {
         Result {
-          if webQuery != nil {
-            return try AssistSearch.run(query: q, at: sourceTime, opt: options, child: job)
-          }
           return try Advisor.ask(
             material, snapshot: references, scribe: scribe, question: q, prior: prior,
             opt: options,
@@ -740,7 +774,7 @@ import SwiftUI
         aiError =
           (scribe ? "書記" : "アシスト") + "　" + error.localizedDescription
           + "　Claude Code のログインとモデルを確認してください。"
-        if webQuery == nil && !q.isEmpty && question.isEmpty { question = q }
+        if topic == nil && !q.isEmpty && question.isEmpty { question = q }
         if automatic {
           let failures = (scribe ? failedNotes : failedChecks) + 1
           let retry = failures == 1 ? Date().addingTimeInterval(15) : Date.distantFuture
@@ -767,14 +801,14 @@ import SwiftUI
           checkRetry = .distantPast
         }
         if automatic && scribe
-          && (!liveChecks || material.allSatisfy({ assistIDs.contains($0.id) }))
+          && (!liveChecks || noteIDs.allSatisfy(assistIDs.contains))
         {
           preceding = material.suffix(3).map(\.line).joined(separator: "\n")
         }
         if automatic && scribe && (value == nil || value?.text == lastAutoSummary) {
           // Consume this automatic batch only. The transcript stays available
           // to an explicit "ここまで要約" request.
-          autoNotes.subtract(material.map(\.id))
+          autoNotes.subtract(noteIDs)
           noteRetry = .distantPast
           failedNotes = 0
           noteResult = "確認済み · 新しい要点なし"
@@ -797,17 +831,17 @@ import SwiftUI
           finish("duplicate")
           return
         }
-        if scribe { a.coveredIDs = material.map(\.id) }
+        if scribe { a.coveredIDs = noteIDs }
         do {
           try append(a, session.log)
           results.append(a)
           if scribe {
-            let covered = Set(material.map(\.id))
+            let covered = Set(noteIDs)
             if automatic {
               lastAutoSummary = a.text
               if !liveChecks || covered.isSubset(of: assistIDs) {
                 memory.remember(a)
-                if liveChecks { queue.update(a.topics ?? [], from: material) }
+                if liveChecks { queue.update(a.topics ?? [], from: material, revisions: revisions) }
               }
             }
             autoNotes.subtract(covered)

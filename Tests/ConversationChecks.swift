@@ -235,7 +235,11 @@ enum ConversationChecks {
       """
       #!/bin/sh
       payload=$(cat)
-      case "$*" in *Read*|*Glob*|*Grep*) exit 21 ;; *WebSearch*) ;; *) exit 22 ;; esac
+      case "$*" in *WebSearch*) ;; *)
+        echo '{"kind":"check","reason":"needs_web","searchQuery":"PUBLIC_QUERY","confidence":"high"}'
+        exit 0 ;;
+      esac
+      case "$*" in *Read*|*Glob*|*Grep*) exit 21 ;; esac
       case "$payload" in *PRIVATE_DATA*) exit 23 ;; *PUBLIC_QUERY*) ;; *) exit 24 ;; esac
       cat <<'DATA'
       \(stream)
@@ -249,10 +253,25 @@ enum ConversationChecks {
     s.toggleAI(true)
     s.accept([turn(7, "PRIVATE_DATA")])
     s.question = "PRIVATE_DATA"
-    s.request(scribe: false, webQuery: "PUBLIC_QUERY")
+    s.opt.webSearch = false
+    s.request(scribe: false)
     try await finish()
-    precondition(s.results.last?.kind == "web" && s.results.last?.question == "PUBLIC_QUERY")
-    precondition(s.decisions.last?.stage == "assist.web" && s.decisions.last?.count == 0)
+    precondition(s.decisions.last?.appReason == "web_disabled")
+    s.opt.webSearch = true
+    s.question = "PRIVATE_DATA"
+    s.request(scribe: false)
+    try await finish()
+    precondition(s.results.last?.kind == "web" && s.results.last?.question.hasSuffix("PUBLIC_QUERY") == true)
+    precondition(!AssistSearch.allowed("person@example.org") && !AssistSearch.allowed("/private/data"))
+    let focusWeb = turn(8, "最新の情報を調べてください")
+    let automaticWeb = try Advisor.ask([focusWeb], snapshot: nil, scribe: false, question: "",
+      prior: "", opt: s.opt, child: Child(), focus: focusWeb, automatic: true)
+    precondition(automaticWeb.advice?.kind == "web" && automaticWeb.advice?.quote == focusWeb.text)
+    s.question = "draft"
+    s.request(scribe: false, topic: MeetingTopic(title:"test", point:"info"))
+    try await finish()
+    precondition(s.question == "draft" && s.decisions.last?.stage == "assist.topic")
+    s.opt.webSearch = false
     s.disconnect()
     s.clear()
     s.opt.claude = cli.path
@@ -261,7 +280,32 @@ enum ConversationChecks {
     )
     let fragments = [turn(0, "会議全体を"), turn(1, "要約してください"), turn(2, "次の話題"), turn(7, "再開")]
     let grouped = Utterance.paragraphs(fragments)
-    precondition(grouped.count == 3 && grouped.first?.text == "会議全体を要約してください。")
+    precondition(grouped.count == 2 && grouped.first?.text == "会議全体を要約してください。次の話題")
+    let continuous = (0..<10).map { turn($0, "続きです") }
+    precondition(Utterance.paragraphs(continuous).count == 1)
+    var refinement = RefinementQueue()
+    for i in 0..<3 {
+      refinement.add(Clip(file: "test", track: .mic, start: Double(i*5), duration: 5, hz: 16000,
+        channels: 1, peak: 1), [fragments[i]])
+    }
+    precondition(refinement.ready.count == 1 && refinement.ready[0].combined.duration == 15)
+    let initial = Array(fragments.prefix(3))
+    let merged = turn(0, "会議全体を要約してください。次の話題")
+    let edit = TranscriptRevision(initial, [merged])!
+    precondition(TranscriptRevision.apply([edit], to: fragments).map(\.text) == [merged.text,"再開"])
+    precondition(TranscriptRevision(initial, [turn(0, "会議全体を")]) == nil)
+    precondition(TranscriptRevision([turn(0, "条件は3件")], [turn(0, "条件は5件")]) == nil)
+    precondition(TranscriptRevision([turn(0, "設定しないです")], [turn(0, "設定します")]) == nil)
+    precondition(TranscriptRevision([turn(0, "現在の設定"), turn(1, "確認します")],
+      [turn(0, "現在の設定がどうなっているか確認します")]) != nil)
+    let middle = [turn(0, "この機能について"), turn(1, "はい"), turn(2, "もう少し詳しく教えてほしいです")]
+    precondition(TranscriptRevision(middle, [turn(0, "この機能についていいえもう少し詳しく教えてほしいです")]) == nil)
+    let saved = try Session.make(in: root)
+    for item in fragments { try append(item, saved.transcript) }
+    try append(edit, saved.revisions)
+    s.restore(saved.dir)
+    precondition(s.turns.count == 4 && s.paragraphs.first?.text == merged.text)
+    s.clear()
     precondition(fragments.first?.text == "会議全体を")
     print(
       "PASS: paragraph boundaries, issue verification, no-update context, resolution and full refresh"

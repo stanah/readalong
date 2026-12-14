@@ -137,6 +137,8 @@ struct Setup: View {
               Text("アシスト")
               ModelMenu(title: "アシストのモデル", name: $s.opt.assist)
             }.disabled(s.checking || s.writing || s.pinging)
+            Toggle("アシストのWeb検索を許可", isOn: $s.opt.webSearch).disabled(s.checking)
+            Text("オンにすると、自動・手動の質問で必要なときにClaudeが検索します。会話や資料に基づく検索語が外部に送られ、ログに残る場合があります。").font(.caption).foregroundStyle(.secondary)
             SummaryInterval(seconds: $s.opt.interval)
             Text("こちらは文字起こし後の文章を扱うモデルです。Claude Code の接続先で動作し、Mac へのダウンロードは不要です。")
               .font(.caption).foregroundStyle(.secondary)
@@ -224,8 +226,6 @@ struct MainView: View {
   @State private var startConfirm = false
   @State private var details = false
   @Environment(\.openWindow) private var openWindow
-  @State private var showWeb = false
-  @State private var webQuery = ""
   @State private var showDecisions = false
   @State private var latest = true
   @State private var raw = false
@@ -254,6 +254,9 @@ struct MainView: View {
     if !s.context.folders.isEmpty {
       lines.append("アシストは選んだフォルダ名と関連ファイルの内容も参照します。共有できる資料だけを選んでください。")
     }
+    if s.opt.webSearch {
+      lines.append("アシストのWeb検索はオンです。Claudeが必要と判断すると、会話や資料をもとにした検索語を外部に送信します。")
+    }
     lines.append("接続テストには確認用の短文だけを送ります。音声は送信しません。")
     return lines.joined(separator: "\n")
   }
@@ -275,7 +278,7 @@ struct MainView: View {
         HSplitView {
           transcript.frame(minWidth: 335, idealWidth: 430, maxWidth: .infinity)
           VSplitView {
-            NotebookView(s: s).frame(minHeight: 130, idealHeight: 190)
+            NotebookView(s: s).frame(minHeight: 180, idealHeight: 290)
             assistant.frame(minHeight: 225, maxHeight: .infinity)
           }.frame(minWidth: 405, idealWidth: 560, maxWidth: .infinity)
         }
@@ -722,34 +725,6 @@ struct MainView: View {
         }.foregroundStyle(.secondary)
       }
       HStack {
-        if !s.demo {
-          Button("Web検索…") {
-            webQuery = s.question
-            showWeb = true
-          }.disabled(!s.isAIReady || s.checking)
-            .sheet(isPresented: $showWeb, onDismiss: { webQuery = "" }) {
-              VStack(alignment: .leading, spacing: 14) {
-                Text("公開情報をWeb検索").font(.headline)
-                TextField("検索したい内容", text: $webQuery, axis: .vertical).lineLimit(2...5)
-                  .textFieldStyle(.roundedBorder)
-                Text(
-                  "この欄の内容を Claude Code に送り、検索サービスを利用します。機密事項や個人情報は含めないでください。会議の発言・メモ・参照資料は自動で添付しません。Claude Code による外部ログ通信が発生する場合があります。"
-                )
-                HStack {
-                  Spacer()
-                  Button("キャンセル") { showWeb = false }
-                  Button("検索する") {
-                    s.selectedTab = 0
-                    s.request(scribe: false, webQuery: webQuery)
-                    showWeb = false
-                  }.buttonStyle(.borderedProminent)
-                    .disabled(
-                      !s.isAIReady || s.checking
-                        || webQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-              }.padding(20).frame(width: 480)
-            }
-        }
         TextField(s.demo ? "デモの回答例を表示" : "発言や資料について質問…", text: $s.question, axis: .vertical)
           .lineLimit(1...3).textFieldStyle(.roundedBorder)
         Button {

@@ -9,6 +9,7 @@ struct AdvisorResult {
 }
 
 struct Review: Decodable {
+  var searchQuery: String?
   var reason: String?
   let kind: String
   var quote: String?
@@ -29,7 +30,7 @@ struct Review: Decodable {
 
   // Use the original transcript when the model adds punctuation to a spoken question.
   // Never normalize a correction or attribute a paraphrase to a speaker.
-  private func match(in turns: [Utterance], focus: Utterance?) -> (Utterance, String)? {
+  fileprivate func match(in turns: [Utterance], focus: Utterance?) -> (Utterance, String)? {
     let words = (quote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let candidates = focus.map { [$0] } ?? turns
     if words.count >= 3, let turn = candidates.last(where: { $0.text.contains(words) }) {
@@ -110,7 +111,7 @@ struct Review: Decodable {
     let clarify = "対象を特定できませんでした。確認したい機能名や資料名と、知りたい点を教えてください。"
     if kind == "none" {
       let web = code == "needs_web"
-      let text = web ? "最新の情報が必要です。「Web検索」で検索語を確認してから検索してください。" : clarify
+      let text = web ? "最新の公開情報を確認できませんでした。" : clarify
       if !direct, let focus,
         ["insufficient_context", "unclear_audio", "needs_web"].contains(code ?? "")
       {
@@ -210,6 +211,9 @@ enum Advisor {
         提案と決定を区別し、担当・期限は明言された場合に限る。独自の回答や推測を加えない。相づち、単なる疎通確認、意味の取れない反復は省く。
         """
     } else {
+      let search = opt.webSearch && (!automatic || target != nil)
+        ? "最新情報や公開資料の検証が必要かを判断する。必要な場合だけ kind=check、reason=needs_web とし、searchQuery に公開用の短い検索語を追加する。会話の転載、個人名、機密、内部資料の内容、識別子は含めない。安全に抽象化できなければ unverified とする。"
+        : "Web検索は許可されていない。最新情報が必要なら check と reason=needs_web を返す。"
       let instruction: String
       if !automatic || target.map({ AssistQueue.explicit($0.text) }) == true {
         instruction =
@@ -225,7 +229,7 @@ enum Advisor {
         previous は過去の書記ノート抜粋。経緯の把握に使い、訂正や新しい発言を優先する。過去の要約だけを訂正の根拠にしない。
         \(instruction)
         現在の画面、接続や実行状況を直接確認したかのように答えない。質問・仮説・提案と断定を区別する。
-        Web検索はこの処理では使えない。最新情報が必要なら check で「Web検索」用の検索語を提案する。利用者の画面や接続状態は断定しない。
+        \(search)
         質問・依頼への回答で、根拠ある可能性を示せるなら answer と confidence low で、仮説と検証方法を示す。情報不足なら check で不足点と次の確認を一つ示す。
         JSONオブジェクトのみ。none や check では reason に次の分類を一つだけ付ける。insufficient_context（情報不足）、unclear_audio（認識不明）、resolved（解決済み）、not_question（質問ではない）、no_conflict（矛盾なし）、needs_web（検索が必要）、unverified（根拠不足）。例 {"kind":"none","reason":"no_conflict"}。
         形は {"kind":"answer|correction|check","quote":"focus があればその発言、なければ該当発言の一部を原文のまま抜粋。時刻と話者を除く","message":"日本語で結論と根拠を3文以内で。誤りは訂正案を穏やかに示す","file":"事前メモは @context、資料はフォルダ名を含む相対パス","line":1,"excerpt":"根拠となる原文1行。行番号を除き省略不可","confidence":"high|low"}。
@@ -276,6 +280,33 @@ enum Advisor {
           model: model, topics: topics, fullOutline: !automatic))
     }
     let review = try Review.parse(result)
+    if review.reason == "needs_web", ["check", "none"].contains(review.kind),
+      !automatic || target != nil {
+      func fallback(_ reason: String, _ text: String) -> AdvisorResult {
+        AdvisorResult(advice: Advice(at: target?.at ?? at, kind: "check", text: text,
+          quote: target?.text ?? "", question: question, model: "Readalong"),
+          modelKind: review.kind, modelReason: review.reason, appReason: reason)
+      }
+      guard opt.webSearch else {
+        return fallback("web_disabled", "最新の公開情報が必要です。設定でアシストのWeb検索を許可できます。")
+      }
+      let query = (review.searchQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard (!automatic || review.match(in: turns, focus: target) != nil),
+        AssistSearch.allowed(query), !turns.contains(where: { $0.text == query }),
+        !child.isCancelled else {
+        return fallback("web_blocked", "公開用の検索語を確認できなかったため、検索を見送りました。")
+      }
+      do {
+        var answer = try AssistSearch.run(query: query, at: target?.at ?? at, opt: opt, child: child)
+        answer.modelReason = review.reason
+        answer.advice?.quote = target?.text ?? ""
+        if !question.isEmpty { answer.advice?.question = question + "\n検索語　" + query }
+        return answer
+      } catch {
+        if child.isCancelled { throw CancellationError() }
+        return fallback("web_failed", "Web検索の回答と出典を確認できませんでした。")
+      }
+    }
     return review.decide(
       snapshot: source, turns: turns, question: question, model: model,
       now: at, context: context, focus: target, automatic: automatic)
@@ -284,6 +315,11 @@ enum Advisor {
 
 // A standalone request has no meeting context, file tools or conversation history.
 enum AssistSearch {
+  static func allowed(_ query: String) -> Bool {
+    (2...80).contains(query.count)
+      && query.allSatisfy { $0.isLetter || $0.isNumber || " ._+#-".contains($0) }
+      && query.range(of: #"[A-Za-z0-9_-]{24,}|[0-9]{7,}|[0-9]+(?:\.[0-9]+){3}|(?i:password|token|secret|api.key|sk-|ghp_)"#, options: .regularExpression) == nil
+  }
   static func run(query: String, at: Double, opt: Options, child: Child) throws -> AdvisorResult {
     let directory = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try privateFolder(directory)

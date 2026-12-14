@@ -19,7 +19,7 @@ struct AssistQueue {
   var urgent: Int { questions.count + issues.count }
   var pending: Int { urgent + other.count }
 
-  mutating func update(_ topics: [MeetingTopic], from turns: [Utterance]) {
+  mutating func update(_ topics: [MeetingTopic], from turns: [Utterance], revisions: [TranscriptRevision] = []) {
     for topic in topics {
       let issue = topic.issue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if handled[topic.title] == issue { continue }
@@ -30,7 +30,10 @@ struct AssistQueue {
         Self.route(focus.text) != .contextOnly
       else { continue }
       handled[topic.title] = issue
-      if !answered.contains(focus.id) { issues.append((topic.title, issue, focus)) }
+      let ids = revisions.first { $0.updated.contains { $0.id == focus.id } }?.ids ?? [focus.id]
+      if answered.isDisjoint(with: ids), !questions.contains(where: { ids.contains($0.id) }) {
+        issues.append((topic.title, issue, focus))
+      }
     }
   }
 
@@ -61,7 +64,7 @@ struct AssistQueue {
     let requests = ["アシストして", "教えて", "調べて", "確認して", "説明して", "比較して", "検索して", "答えて", "解説して"]
     return ["アシストお願い", "アシストお願いします", "アシストをお願いします"].contains(where: phrase.hasSuffix)
       || requests.contains { verb in
-        ["", "ください", "下さい", "ほしい", "欲しい", "もらえますか", "くれますか"].contains {
+        ["", "ください", "下さい", "ほしい", "欲しい", "ほしいです", "欲しいです", "もらえますか", "くれますか"].contains {
           phrase.hasSuffix(verb + $0)
         }
       }
@@ -201,6 +204,9 @@ extension Activity {
     case "review_only": return "資料照合の対象外"
     case "hypothesis": return "仮説として表示"
     case "duplicate": return "重複"
+    case "web_disabled": return "Web検索オフ"
+    case "web_failed": return "検索結果の確認失敗"
+    case "web_blocked": return "検索語の確認失敗"
     case "accepted": return "採用"
     case "clarification": return "要確認として表示"
     case "model_none": return "AIが見送り · " + modelReasonLabel

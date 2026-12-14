@@ -37,6 +37,12 @@ import Foundation
     precondition(
       audio.fileFormat.sampleRate == 16000 && audio.fileFormat.channelCount == 1
         && abs(audio.length - 192000) < 50)
+    let combined = root.appendingPathComponent("combined.wav")
+    try Transcriber.wave(clips.filter { $0.track == .teams }.map {
+      session.dir.appendingPathComponent($0.file)
+    }, combined)
+    let joined = try AVAudioFile(forReading: combined)
+    precondition(abs(joined.length - 224000) < 100)
     print("PASS: two tracks, CAF, gaps, 12 s rollover, 48k stereo to 16k mono WAV")
     let json = #"{"transcription":[{"offsets":{"from":12,"to":2200},"text":" この処理で確定する。 "}]}"#
     let turns = try JSONDecoder().decode(WhisperResult.self, from: Data(json.utf8)).turns(

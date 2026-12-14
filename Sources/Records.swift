@@ -64,34 +64,29 @@ struct Utterance: Codable, Identifiable {
 extension Utterance {
   static func paragraphs(_ turns: [Utterance]) -> [Utterance] {
     var result = [Utterance]()
-    var fragments = 0
-    for t in turns {
-      let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !text.isEmpty else { continue }
-      if var last = result.last, last.track == t.track, t.at - last.until <= 1.8,
-        t.until - last.at <= 36, last.text.count + text.count <= 150, fragments < 6,
-        !["。","！","？","?","!",".","です","ます","でした","ません","ました","ください","ですか","ますか"].contains(where: last.text.hasSuffix)
+    func ending(_ text: String) -> String {
+      if ["ですか","ますか","でしょうか"].contains(where: text.hasSuffix) { return "？" }
+      if ["です","ます","でした","ません","ました","ください"].contains(where: text.hasSuffix) { return "。" }
+      return ""
+    }
+    for var t in turns {
+      t.text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !t.text.isEmpty else { continue }
+      if var last = result.last, last.track == t.track, t.at - last.until <= 3,
+        last.text.count + t.text.count <= 240,
+        last.text.count < 110 || (ending(last.text).isEmpty && !"。！？?!.".contains(last.text.last!))
       {
-        if let a = last.text.last, let b = text.first, a.isASCII, b.isASCII,
-          (a.isLetter || a.isNumber), (b.isLetter || b.isNumber) { last.text += " " }
-        last.text += text
+        if !["が","けど","ので","か","よ","ね","し","、","。","？","?","！","!"].contains(where: t.text.hasPrefix) {
+          last.text += ending(last.text)
+        }
+        if let a = last.text.last, let b = t.text.first, a.isASCII, b.isASCII,
+          (a.isLetter || a.isNumber || ".?!,".contains(a)), (b.isLetter || b.isNumber) { last.text += " " }
+        last.text += t.text
         last.until = max(last.until, t.until)
         result[result.count - 1] = last
-        fragments += 1
-      } else {
-        var copy = t
-        copy.text = text
-        result.append(copy)
-        fragments = 1
-      }
+      } else { result.append(t) }
     }
-    for i in result.indices {
-      let text = result[i].text
-      if ["ですか","ますか"].contains(where: text.hasSuffix) { result[i].text += "？" }
-      else if ["です","ます","でした","ません","ました","ください"].contains(where: text.hasSuffix) {
-        result[i].text += "。"
-      }
-    }
+    for i in result.indices { result[i].text += ending(result[i].text) }
     return result
   }
 }
@@ -163,6 +158,7 @@ struct Advice: Codable, Identifiable {
 struct Session {
   let dir: URL
   var rejected: URL { dir.appendingPathComponent("filtered.jsonl") }
+  var revisions: URL { dir.appendingPathComponent("revisions.jsonl") }
   var transcript: URL { dir.appendingPathComponent("transcript.jsonl") }
   var log: URL { dir.appendingPathComponent("analysis.jsonl") }
   var index: URL { dir.appendingPathComponent("tracks.jsonl") }
@@ -245,6 +241,7 @@ struct Options {
     }
   }
   func includes(_ track: Track) -> Bool { track == .mic ? microphone : teams }
+  var webSearch = false
   var interval = 30
   var vocabulary = ""
   var cpu = false
@@ -270,6 +267,7 @@ struct Options {
     o.assist = d.string(forKey: "assist") ?? o.assist
     o.claude = d.string(forKey: "claude") ?? o.claude
     o.language = o.japaneseOnly ? "ja" : (d.string(forKey: "language") ?? o.language)
+    o.webSearch = d.bool(forKey: "assistWebSearch")
     let previous = (d.object(forKey: "interval") as? Int) ?? 90
     let interval = (d.object(forKey: "intervalV3") as? Int) ?? (previous == 90 ? 30 : previous)
     o.interval = interval == 0 ? 0 : min(300, max(15, interval))
@@ -285,6 +283,7 @@ struct Options {
       "model": model, "scribe": scribe, "assist": assist, "language": language,
       "claude": claude,
     ] { d.set(v, forKey: k) }
+    d.set(webSearch, forKey: "assistWebSearch")
     d.set(interval, forKey: "intervalV3")
     d.set(vocabulary, forKey: "vocabulary")
     d.set(teams, forKey: "teams")
@@ -374,5 +373,68 @@ final class Child: @unchecked Sendable {
       throw Problem("出力が大きすぎます。")
     }
     return try Data(contentsOf: output)
+  }
+}
+
+// Keep the original transcript immutable, including the IDs used by live assistance.
+struct TranscriptRevision: Codable {
+  let ids: [UUID]
+  let updated: [Utterance]
+
+  init?(_ original: [Utterance], _ candidate: [Utterance]) {
+    func clean(_ text: String) -> String {
+      text.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+    let before = original.map { clean($0.text) }
+    let old = before.joined()
+    let new = candidate.map { clean($0.text) }.joined()
+    guard let first = original.first, !old.isEmpty, !new.isEmpty,
+      candidate.allSatisfy({ $0.track == first.track }),
+      new.count * 4 >= old.count * 3, new.count <= old.count * 2,
+      old.filter({ $0.isNumber }) == new.filter({ $0.isNumber })
+    else { return nil }
+    // Align the entire window so recovered words between two clips do not
+    // displace the next match. Protect short answers and explicit negation.
+    guard old.count <= 1000 else { return nil }
+    for term in ["ない", "ません", "違う", "いいえ"] {
+      guard old.components(separatedBy: term).count == new.components(separatedBy: term).count
+      else { return nil }
+    }
+    let removed = Set(Array(new).difference(from: Array(old)).removals.compactMap { change -> Int? in
+      if case .remove(let offset, _, _) = change { return offset }
+      return nil
+    })
+    var offset = 0
+    for word in before {
+      let range = offset..<(offset + word.count)
+      offset = range.upperBound
+      if ["えっと", "えーと", "あのー"].contains(word) { continue }
+      let lost = range.filter(removed.contains).count
+      if lost == 0 || (word.count >= 3 && lost * 2 <= word.count) { continue }
+      // A short misheard fragment may be replaced between two intact phrases.
+      // Never accept a deletion or infer a different yes/no response here.
+      guard word.count <= 2, !["はい","うん","いや","違う","不要","必要","拒否","同意"].contains(word),
+        removed.count * 10 <= old.count, range.lowerBound >= 4, old.count - offset >= 4
+      else { return nil }
+      let left = old.prefix(range.lowerBound).suffix(4)
+      let right = old.dropFirst(offset).prefix(4)
+      guard let start = new.range(of: left)?.upperBound,
+        let end = new[start...].range(of: right)?.lowerBound,
+        (1...8).contains(new.distance(from: start, to: end))
+      else { return nil }
+    }
+    ids = original.map(\.id)
+    updated = candidate
+  }
+
+  static func apply(_ revisions: [Self], to turns: [Utterance]) -> [Utterance] {
+    guard !revisions.isEmpty else { return turns }
+    var available = Set(turns.map(\.id))
+    var additions = [Utterance]()
+    for revision in revisions where !revision.updated.isEmpty && revision.ids.allSatisfy(available.contains) {
+      available.subtract(revision.ids)
+      additions += revision.updated
+    }
+    return (turns.filter { available.contains($0.id) } + additions).sorted { $0.at < $1.at }
   }
 }
