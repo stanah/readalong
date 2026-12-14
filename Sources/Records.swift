@@ -61,6 +61,81 @@ struct Utterance: Codable, Identifiable {
   var text: String
   var line: String { "[\(stamp(at))] \(track.name)　\(text)" }
 }
+extension Utterance {
+  static func paragraphs(_ turns: [Utterance]) -> [Utterance] {
+    var result = [Utterance]()
+    var fragments = 0
+    for t in turns {
+      let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !text.isEmpty else { continue }
+      if var last = result.last, last.track == t.track, t.at - last.until <= 1.8,
+        t.until - last.at <= 36, last.text.count + text.count <= 150, fragments < 6,
+        !["。","！","？","?","!",".","です","ます","でした","ません","ました","ください","ですか","ますか"].contains(where: last.text.hasSuffix)
+      {
+        if let a = last.text.last, let b = text.first, a.isASCII, b.isASCII,
+          (a.isLetter || a.isNumber), (b.isLetter || b.isNumber) { last.text += " " }
+        last.text += text
+        last.until = max(last.until, t.until)
+        result[result.count - 1] = last
+        fragments += 1
+      } else {
+        var copy = t
+        copy.text = text
+        result.append(copy)
+        fragments = 1
+      }
+    }
+    for i in result.indices {
+      let text = result[i].text
+      if ["ですか","ますか"].contains(where: text.hasSuffix) { result[i].text += "？" }
+      else if ["です","ます","でした","ません","ました","ください"].contains(where: text.hasSuffix) {
+        result[i].text += "。"
+      }
+    }
+    return result
+  }
+}
+
+struct MeetingTopic: Codable, Identifiable {
+  var title: String
+  var point: String
+  var detail: String?
+  var decision: String?
+  var action: String?
+  var issue: String?
+  var quote: String?
+  var id: String { title }
+  var details: String {
+    [("詳細",detail),("決定",decision),("次の行動",action),("未解決",issue),("発言",quote)]
+      .compactMap { label, value in
+        guard let value, !value.isEmpty else { return nil }
+        return "\(label)　\(value)"
+      }.joined(separator: "\n\n")
+  }
+  var markdown: String {
+    ["### " + title, point, details].filter { !$0.isEmpty }.joined(separator: "\n\n")
+  }
+}
+
+struct MeetingOutline {
+  var topics = [MeetingTopic]()
+  var legacy = [String]()
+  init(_ results: [Advice]) {
+    for note in results where note.kind == "summary" {
+      guard let changes = note.topics else {
+        legacy.append("[\(stamp(note.at))] \(note.text)")
+        continue
+      }
+      if note.fullOutline == true { topics.removeAll(); legacy.removeAll() }
+      for topic in changes {
+        if let i = topics.firstIndex(where: { $0.title == topic.title }) { topics[i] = topic }
+        else { topics.append(topic) }
+      }
+    }
+  }
+  var text: String { (topics.map(\.markdown) + legacy).joined(separator: "\n\n") }
+}
+
 struct Advice: Codable, Identifiable {
   var id = UUID()
   var at: Double
@@ -71,6 +146,8 @@ struct Advice: Codable, Identifiable {
   var location: String = ""
   var source: String = ""
   var model: String = ""
+  var topics: [MeetingTopic]? = nil
+  var fullOutline: Bool? = nil
   var coveredIDs: [UUID]? = nil
   var title: String {
     switch kind {
@@ -83,6 +160,7 @@ struct Advice: Codable, Identifiable {
 }
 struct Session {
   let dir: URL
+  var rejected: URL { dir.appendingPathComponent("filtered.jsonl") }
   var transcript: URL { dir.appendingPathComponent("transcript.jsonl") }
   var log: URL { dir.appendingPathComponent("analysis.jsonl") }
   var index: URL { dir.appendingPathComponent("tracks.jsonl") }
@@ -119,7 +197,9 @@ struct Session {
         out += "\(i + 1). \(URL(fileURLWithPath: path).lastPathComponent)\n"
       }
     }
-    for entry in analysis {
+    let outline = MeetingOutline(analysis).text
+    if !outline.isEmpty { out += "\n## 書記ノート\n\n" + outline + "\n" }
+    for entry in analysis where entry.kind != "summary" {
       out += "\n## \(stamp(entry.at))　\(entry.title) · \(entry.model)\n\n"
       if !entry.question.isEmpty { out += entry.question + "\n\n" }
       if !entry.quote.isEmpty { out += "> " + entry.quote + "\n\n" }
@@ -127,7 +207,7 @@ struct Session {
       if !entry.location.isEmpty { out += "\n" + entry.location + "\n\n    " + entry.source + "\n" }
     }
     out += "\n## 文字起こし\n\n"
-    for t in turns { out += "- " + t.line + "\n" }
+    for t in Utterance.paragraphs(turns) { out += "- " + t.line + "\n" }
     try put(out, md)
   }
 }

@@ -197,6 +197,7 @@ struct MainView: View {
   @State private var startConfirm = false
   @State private var details = false
   @State private var latest = true
+  @State private var raw = false
   @State private var fullSize: NSRect?
   @State private var history = [URL]()
   @State private var showHistory = false
@@ -213,8 +214,8 @@ struct MainView: View {
     var lines = [
       "対象　\(title)（\(s.context.summary)）\n",
       "書記とアシストには会議名と事前メモを送ります。",
-      "書記はオンにした後の音声区間を自動で要約します。手動要約ではそれ以前の未要約の発言や過去のノートも送ります。",
-      "アシストは具体的な質問や資料と照合する発言を最大6件ずつ送ります。手動では質問文と、選んだ発言の前後または直近の発言を最大6件送ります。",
+      "書記はオンにした後の音声区間を自動で要約します。前回末尾の最大3件も参照します。手動要約は有効化前を含む全発言とノートの抜粋を送ります。",
+      "アシストは具体的な質問、書記が拾った未解決事項や資料と照合する発言を最大6件ずつ送ります。手動では質問文と、選んだ発言の前後または直近の発言を最大6件送ります。",
       "両方の役割が、今回の接続中に作った自動要約の抜粋（最大2,400文字）を会話の背景として使います。",
     ]
     if !s.context.folders.isEmpty {
@@ -506,15 +507,18 @@ struct MainView: View {
     }.font(.caption).foregroundStyle(.secondary).help("各入力のピーク値（dBFS）")
   }
   var transcript: some View {
-    VStack(spacing: 0) {
+    let visible = raw ? (s.turns + s.rejected).sorted { $0.at < $1.at } : s.paragraphs
+    return VStack(spacing: 0) {
       HStack {
         Label("文字起こし", systemImage: "waveform").font(.headline)
         Spacer()
+        Toggle("原文", isOn: $raw).toggleStyle(.switch).controlSize(.mini)
+          .help("ノイズ候補を含む認識結果を区切りごとに表示")
         Toggle("追従", isOn: $latest).toggleStyle(.switch).controlSize(.mini)
           .accessibilityLabel("最新の発言に追従")
         CopyText("文字起こしをすべてコピー", label: "全件コピー") {
-          s.turns.map(\.line).joined(separator: "\n")
-        }.disabled(s.turns.isEmpty)
+          visible.map(\.line).joined(separator: "\n")
+        }.disabled(visible.isEmpty)
       }.padding(.horizontal, 15).padding(.top, 14)
       HStack {
         if s.pending > 0 { ProgressView().controlSize(.mini) }
@@ -532,11 +536,11 @@ struct MainView: View {
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 6) {
-            if s.turns.isEmpty {
+            if visible.isEmpty {
               Text(s.isActive ? "音声を検出した区間から、発言をここに表示します。" : "発言の記録はまだありません。").font(.callout)
                 .foregroundStyle(.secondary).padding()
             }
-            ForEach(s.turns) { t in
+            ForEach(visible) { t in
               VStack(alignment: .leading, spacing: 6) {
                 HStack {
                   Button {
@@ -550,6 +554,9 @@ struct MainView: View {
                         .medium)
                       Text(stamp(t.at)).monospacedDigit().foregroundStyle(.secondary)
                       Spacer()
+                      if raw && s.rejected.contains(where: { $0.id == t.id }) {
+                        Text("ノイズ候補").foregroundStyle(.secondary)
+                      }
                       if s.selected == t.id {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.blue)
                       } else {
@@ -570,11 +577,11 @@ struct MainView: View {
                 ).id(t.id)
             }
           }.padding(.horizontal, 8).padding(.bottom, 12)
-        }.onChange(of: s.turns.count, initial: true) { _, _ in
-          if latest, let id = s.turns.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+        }.onChange(of: visible.last?.until, initial: true) { _, _ in
+          if latest, let id = visible.last?.id { proxy.scrollTo(id, anchor: .bottom) }
         }
         .onChange(of: latest) { _, enabled in
-          if enabled, let id = s.turns.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+          if enabled, let id = visible.last?.id { proxy.scrollTo(id, anchor: .bottom) }
         }
       }
       Divider()
@@ -593,7 +600,7 @@ struct MainView: View {
           }
         }
         Spacer()
-        Text("\(s.turns.count) 件").font(.caption).foregroundStyle(.secondary)
+        Text("\(visible.count) 件").font(.caption).foregroundStyle(.secondary)
       }.padding(12)
     }.background(Color(nsColor: .controlBackgroundColor))
   }
@@ -638,7 +645,7 @@ struct MainView: View {
   }
   var composer: some View {
     VStack(alignment: .leading, spacing: 6) {
-      if let t = s.turns.first(where: { $0.id == s.selected }) {
+      if let t = s.selection {
         HStack {
           Text(stamp(t.at) + "　" + t.text).lineLimit(1).font(.caption)
           Spacer()
@@ -672,10 +679,10 @@ struct MainView: View {
         Label(s.asrStatus, systemImage: "waveform")
         Spacer(minLength: 0)
         CopyText("文字起こしをすべてコピー", label: "全文") {
-          s.turns.map(\.line).joined(separator: "\n")
+          s.paragraphs.map(\.line).joined(separator: "\n")
         }.disabled(s.turns.isEmpty)
       }.font(.caption).foregroundStyle(.secondary)
-      if let t = s.turns.last { Text(t.line).lineLimit(3).font(.callout).textSelection(.enabled) }
+      if let t = s.paragraphs.last { Text(t.line).lineLimit(3).font(.callout).textSelection(.enabled) }
       HStack {
         if s.demo { Button(s.demoStep < 2 ? "次の発言" : "最初に戻る") { s.advanceDemo() } }
         Button("要約") { s.request(scribe: true) }.disabled(
@@ -695,7 +702,7 @@ struct MainView: View {
           if let a = s.results.last(where: { $0.kind != "summary" }) {
             AdviceItem(a: a, dense: true)
           }
-          if let a = s.latestNote { Text(a.text).font(.callout).textSelection(.enabled) }
+          if s.latestNote != nil { Text(s.noteText).font(.callout).textSelection(.enabled) }
         }.frame(maxWidth: .infinity, alignment: .leading)
       }
       composer

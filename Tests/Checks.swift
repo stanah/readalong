@@ -82,7 +82,7 @@ import Foundation
       esac
       case "$*" in
         *"--model sonnet"*) echo '{"kind":"correction","quote":"この処理で確定する。","message":"確認","file":"main.rs","line":2,"excerpt":"Ok(hash)","confidence":"high"}' ;;
-        *"--model haiku"*) echo '書記の要約' ;;
+        *"--model haiku"*) echo '{"topics": [{"title": "議題3", "point": "書記の要約"}]}' ;;
         *) exit 33 ;;
       esac
       """, mock)

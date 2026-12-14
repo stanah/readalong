@@ -49,6 +49,40 @@ struct SpeechActivity {
 struct SpeechGate {
   let isQuiet: Bool
   private let weak: Bool
+  private var pcm: AVAudioPCMBuffer? = nil
+  private var floor: Float = 0
+  // Sustained periodic energy across adjacent 40 ms frames distinguishes voiced
+  // syllables from isolated impacts. Only used for short, ambiguous transcripts.
+  static func voicedRun(_ pcm: AVAudioPCMBuffer, floor: Float) -> Int {
+    guard let data = pcm.floatChannelData else { return Int.max }
+    let rate = Int(pcm.format.sampleRate)
+    let hop = rate / 50
+    let window = 2 * hop
+    guard hop > 0, Int(pcm.frameLength) >= window else { return 0 }
+    var best = 0, run = 0
+    let threshold = max(0.00012, floor * 1.8)
+    for offset in stride(from: 0, through: Int(pcm.frameLength) - window, by: hop) {
+      let p = data[0] + offset
+      var energy: Float = 0
+      for i in 0..<window { energy += p[i] * p[i] }
+      var voiced = false
+      if energy > Float(window) * threshold * threshold {
+        for lag in stride(from: rate / 400, through: rate / 75, by: 2) {
+          var xy: Float = 0, power: Float = 0
+          for i in lag..<window {
+            let x = p[i], y = p[i - lag]
+            xy += x * y
+            power += x * x + y * y
+          }
+          if 2 * xy > 0.60 * power { voiced = true; break }
+        }
+      }
+      run = voiced ? run + 1 : 0
+      if run >= 5 { return run }
+      best = max(best, run)
+    }
+    return best
+  }
 
   // Inspect the local mono WAV used for recognition, including when replaying
   // older recordings. No changes to either the original CAF or the WAV.
@@ -70,11 +104,14 @@ struct SpeechGate {
     let floor = levels[levels.count / 10]
     let quiet = signal < 0.00012 || (signal < 0.001 && signal < floor * 1.4)
     let weak = signal < floor * 1.8 || levels.filter { $0 >= 0.00012 }.count < 12
-    return SpeechGate(isQuiet: quiet, weak: weak)
+    return SpeechGate(isQuiet: quiet, weak: weak, pcm: pcm, floor: floor)
   }
 
   func filter(_ turns: [Utterance]) -> [Utterance] {
     guard !isQuiet else { return [] }
+    if turns.count == 1, let pcm, Double(pcm.frameLength) >= 3 * pcm.format.sampleRate,
+      ["はい","ごめん","うん","すみません"].contains(turns[0].text.filter { !$0.isWhitespace && !$0.isPunctuation }),
+      Self.voicedRun(pcm, floor: floor) < 5 { return [] }
     guard weak else { return turns }
     return turns.filter { turn in
       let text = turn.text.filter { !$0.isWhitespace && !$0.isPunctuation }

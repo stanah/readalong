@@ -74,10 +74,10 @@ struct ConnectionTest: View {
 
 struct NotebookView: View {
   @ObservedObject var s: Studio
-  @State private var follow = true
-  private var notes: [Advice] { s.results.filter { $0.kind == "summary" } }
+  @State private var expanded = Set<String>()
 
   var body: some View {
+    let outline = s.outline
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
         Label("書記", systemImage: "note.text").font(.headline).foregroundStyle(.teal)
@@ -95,43 +95,46 @@ struct NotebookView: View {
         Text(s.scribeStatus).foregroundStyle(.secondary).fixedSize(
           horizontal: false, vertical: true)
         Spacer(minLength: 0)
-        if !notes.isEmpty {
-          Toggle("追従", isOn: $follow).toggleStyle(.switch).controlSize(.mini)
-            .accessibilityLabel("書記ノートの最新の要約に追従").fixedSize()
-          CopyText("書記ノートをすべてコピー", label: "全件コピー") { s.noteText }
-            .fixedSize()
+        if s.latestNote != nil {
+          CopyText("書記ノートをすべてコピー", label: "全件コピー") { s.noteText }.fixedSize()
         }
       }.font(.caption)
-      if notes.isEmpty {
-        Text(s.isAIReady ? "決定事項や未解決の問いを時系列で残します。" : "Claude Code をオンにすると要約できます。")
+      if s.latestNote == nil {
+        Text(s.isAIReady ? "話題ごとに要点、決定、未解決事項をまとめます。" : "Claude Code をオンにすると要約できます。")
           .font(.callout).foregroundStyle(.secondary)
         Spacer(minLength: 0)
       } else {
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: 9) {
-              ForEach(notes) { note in
-                VStack(alignment: .leading, spacing: 4) {
-                  Divider()
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 10) {
+            ForEach(outline.topics) { topic in
+              Divider()
+              Button {
+                if !expanded.insert(topic.id).inserted { expanded.remove(topic.id) }
+              } label: {
+                VStack(alignment: .leading, spacing: 5) {
                   HStack {
-                    Text(stamp(note.at)).monospacedDigit()
-                    Text(note.model.capitalized)
-                    if note.id == s.latestNote?.id { Text("最新").foregroundStyle(.teal) }
+                    Image(systemName: expanded.contains(topic.id) ? "chevron.down" : "chevron.right")
+                      .foregroundStyle(.teal)
+                    Text(topic.title).fontWeight(.semibold)
                     Spacer()
-                    CopyText("この要約をコピー") { note.copyText }
-                  }.font(.caption).foregroundStyle(.secondary)
-                  Text(note.text).textSelection(.enabled).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                }.id(note.id)
+                    if topic.issue?.isEmpty == false { Text("未解決").font(.caption).foregroundStyle(.orange) }
+                    if topic.decision?.isEmpty == false { Text("決定あり").font(.caption).foregroundStyle(.teal) }
+                  }
+                  Text(topic.point).fixedSize(horizontal: false, vertical: true)
+                }.contentShape(Rectangle())
+              }.buttonStyle(.plain)
+              if expanded.contains(topic.id) {
+                Text(topic.details.isEmpty ? topic.point : topic.details)
+                  .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                CopyText("この話題をコピー", label: "話題をコピー") { topic.markdown }
               }
-            }.padding(.trailing, 4)
-          }
-          .onChange(of: s.latestNote?.id, initial: true) { _, id in
-            if follow, let id { proxy.scrollTo(id, anchor: .bottom) }
-          }
-          .onChange(of: follow) { _, enabled in
-            if enabled, let id = s.latestNote?.id { proxy.scrollTo(id, anchor: .bottom) }
-          }
+            }
+            if !outline.legacy.isEmpty {
+              Divider()
+              Text("以前の記録").font(.headline)
+              Text(outline.legacy.joined(separator: "\n\n")).textSelection(.enabled)
+            }
+          }.padding(.trailing, 4)
         }
       }
     }.padding(.horizontal, 15).padding(.vertical, 12)

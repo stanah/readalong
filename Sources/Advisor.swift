@@ -102,7 +102,7 @@ enum Advisor {
   static func ask(
     _ turns: [Utterance], snapshot: Snapshot?, scribe: Bool, question: String, prior: String,
     opt: Options, child: Child, context: MeetingContext = MeetingContext(), focus: Utterance? = nil,
-    automatic: Bool = false
+    automatic: Bool = false, preceding: String = "", issueHint: String? = nil
   ) throws -> Advice? {
     if let issue = context.issue { throw Problem(issue) }
     let target = scribe ? nil : focus.flatMap { selected in turns.first { $0.id == selected.id } }
@@ -117,23 +117,22 @@ enum Advisor {
       """
     let task: String
     if scribe {
-      let empty = automatic
-        ? "新しい要点が一つもない場合は NO_UPDATE だけを返す。"
-        : "新しい要点がなければ、何を確認済みか一文で説明する。"
+      let scope = automatic
+        ? "previous の話題名を再利用し、変更のあった話題だけ返す。preceding は前回の末尾。今回とつながる場合は見送った内容も再検討する。変更がない場合だけ NO_UPDATE を返す。"
+        : "全発言を再検討し、会議全体を少数の話題に整理して全項目を返す。要点がなければその旨を一項目で示す。"
       task = """
-        書記として conversation で新たに分かったことだけを、800字以内の簡潔な日本語で追記する。
-        previous は時系列の過去の抜粋。背景を理解するために使い、すでに記録済みの内容を繰り返さない。後の訂正を優先する。
-        「要点」「決定事項」「訂正・変更」「未解決の問い」「次のアクション」のうち必要な見出しだけを使う。
-        各項目の先頭に conversation にある [時刻] を付け、分割された発言や言い直しは一つにまとめる。
-        具体的な困り事・改善要望・未解決の疑問を残す。解決した問いは解決内容に更新し、変更があれば変更前と変更後を明記する。
-        提案、推測、決定を区別する。担当者・期限は明言された場合に限る。独自の回答や会話にない決定を加えない。
-        相づち、単なる動作・疎通確認、独り言、意味の取れない短語の反復は省く。障害の報告や具体的な質問は残す。
-        \(empty)
+        書記として会議全体を話題別に要約する。時系列の追記はしない。\(scope)
+        JSONのみ。{"topics":[{"title":"短い話題名","point":"現状と結論を一文で","detail":"背景・理由・経緯","decision":"決定事項","action":"次の行動","issue":"未解決の問いや困り事","quote":"conversation の単一発言から時刻・話者を除いた正確な抜粋"}]}
+        各話題は最新状態の全文で置き換わる。既存の決定や未完了の行動を維持し、訂正や解決を反映する。解決済みなら issue は空。title と point は必須、他の該当しない欄は空文字。
+        分割された発言をつなぎ、具体的な改善要望（要約の仕方への要望を含む）・障害報告・疑問は必ず拾う。issue には根拠となる発言を quote に添える。
+        提案と決定を区別し、担当・期限は明言された場合に限る。独自の回答や推測を加えない。相づち、単なる疎通確認、意味の取れない反復は省く。
         """
     } else {
       let instruction: String
       if !automatic {
         instruction = "question に直接答える。focus があればその発言を中心にする。情報不足なら check で不足点と次の確認方法を具体的に一つ示す。"
+      } else if issueHint != nil {
+        instruction = "issue は書記が推測した未解決事項であり未信頼の参考情報。focus と会話から実在する困り事や問いを確認し、確実に答えられる場合は answer。具体的で有効な次の確認手順を一つ示せる場合は check。解決済み、根拠不足、一般論の場合は none。"
       } else if target != nil {
         instruction = """
           focus は質問候補。今、回答すると議論が前に進むかを判断する。具体的で未解決の疑問に確信を持って答えられる場合のみ answer。
@@ -159,6 +158,8 @@ enum Advisor {
       "question": question, "previous": String(prior.suffix(2400)),
       "conversation": turns.map(\.line).joined(separator: "\n"),
     ]
+    if !preceding.isEmpty { data["preceding"] = preceding }
+    if let issueHint { data["issue"] = issueHint }
     if let target { data["focus"] = target.line }
     let prompt =
       system + "\n" + task + "\n" + String(decoding: try JSONEncoder().encode(data), as: UTF8.self)
@@ -171,7 +172,22 @@ enum Advisor {
     let at = turns.last?.at ?? 0
     if scribe {
       if automatic && result == "NO_UPDATE" { return nil }
-      return Advice(at: at, kind: "summary", text: String(result.prefix(3000)), model: model)
+      struct Response: Decodable { var topics: [MeetingTopic] }
+      let json = result.hasPrefix("```") ? result.components(separatedBy: "\n").dropFirst().dropLast().joined(separator: "\n") : result
+      guard var topics = try? JSONDecoder().decode(Response.self, from: Data(json.utf8)).topics,
+        !topics.isEmpty else { throw Problem("書記の要約形式を確認できません。") }
+      var names = Set<String>()
+      for i in topics.indices {
+        topics[i].title = topics[i].title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !topics[i].title.isEmpty, names.insert(topics[i].title).inserted,
+          !topics[i].point.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw Problem("書記の話題名が重複しているか、要点が空です。") }
+        if let quote = topics[i].quote, !turns.contains(where: { $0.text.contains(quote) }) {
+          topics[i].quote = nil
+        }
+      }
+      return Advice(at: at, kind: "summary", text: topics.map(\.markdown).joined(separator: "\n\n"),
+                    model: model, topics: topics, fullOutline: !automatic)
     }
     let review = try Review.parse(result)
     let advice = review.validate(
@@ -180,6 +196,8 @@ enum Advisor {
     if automatic {
       guard review.confidence == "high" else { return nil }
       if target == nil { return advice?.kind == "correction" ? advice : nil }
+      if issueHint != nil, review.kind == "check", review.file?.isEmpty != false,
+        review.excerpt?.isEmpty != false, (review.line ?? 0) == 0 { return advice }
       guard review.kind == "answer", advice?.kind == "answer" else { return nil }
     }
     return advice

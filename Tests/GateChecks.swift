@@ -68,6 +68,19 @@ enum GateChecks {
     precondition(noise.filter(turns).map(\.id) == [turns[2].id])
     precondition(regular.filter(turns).map(\.id) == turns.map(\.id))
     precondition(quietVoice.filter([turns[2]]).first?.text == turns[2].text)
+    let reply = [Utterance(at: 0, until: 1, track: .mic, text: "はい。")]
+    precondition(regular.filter(reply).count == 1)
+    for sustained in [false, true] {
+      let wav = root.appendingPathComponent(UUID().uuidString + ".wav")
+      do {
+        let file = try AVAudioFile(forWriting: wav, settings: voice.format.settings)
+        for i in 0..<400 {
+          try file.write(from: sustained && i < 60 ? soft : (i % 20 == 0 ? voice : silent))
+        }
+      }
+      let gate = try SpeechGate.inspect(wav)
+      precondition(!gate.isQuiet && gate.filter(reply).count == (sustained ? 1 : 0))
+    }
     print("PASS: pause cuts, independent clocks, all frames saved, quiet voice and noise handling")
   }
 }

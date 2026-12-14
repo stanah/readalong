@@ -21,20 +21,28 @@ enum ConversationChecks {
       esac
       case "$*" in
         *'--model haiku'*)
-          case "$request" in
-            *"FIRST_PAYLOAD"*) echo '決定事項'; echo '[00:01] MEM_A' ;;
-            *"MIXED_PAYLOAD"*) echo 'MEM_MANUAL' ;;
+          current=$(printf '%s' "$request" | tail -1 | /usr/bin/plutil -extract conversation raw -o - -)
+          case "$current" in
+            *"時計の表示"*"時計を修正"*) echo '{"topics":[{"title":"計測","point":"正常に復帰"}]}' ;;
+            *"時計の表示"*) case "$request" in
+              *"SILENT_PAYLOAD"*) echo '{"topics":[{"title":"計測","point":"経過時間が不明","issue":"表示が止まる","quote":"時計の表示が固定されたまま"}]}' ;;
+              *) exit 95 ;;
+            esac ;;
+            *"時計を修正"*) echo '{"topics":[{"title":"計測","point":"正常に復帰","decision":"修正済み"}]}' ;;
+            *"FIRST_PAYLOAD"*) echo '{"topics": [{"title": "議題5", "point": "MEM_A"}]}' ;;
+            *"MIXED_PAYLOAD"*) echo '{"topics": [{"title": "議題8", "point": "MEM_MANUAL"}]}' ;;
             *"SILENT_PAYLOAD"*) echo NO_UPDATE ;;
-            *"DISABLED"*) echo 'MEM_OFF' ;;
-            *"WRITER_PENDING"*) echo 'IN_FLIGHT' ;;
+            *"DISABLED"*) echo '{"topics": [{"title": "議題9", "point": "MEM_OFF"}]}' ;;
+            *"WRITER_PENDING"*) echo '{"topics": [{"title": "議題10", "point": "IN_FLIGHT"}]}' ;;
             *"NEW_NOTE"*) case "$request" in
-              *MEM_A*) echo '訂正・変更'; echo '[00:14] 場所を変更。' ;;
+              *MEM_A*) echo '{"topics": [{"title": "議題6", "point": "場所を変更。"}]}' ;;
               *) exit 93 ;;
             esac ;;
-            *) echo '要点'; echo '更新事項' ;;
+            *) echo '{"topics": [{"title": "議題7", "point": "更新事項"}]}' ;;
           esac ;;
         *'--model sonnet'*)
           case "$request" in
+            *'表示が止まる'*) echo '{"kind":"check","confidence":"high","message":"開始時刻と表示時刻の差を確認","quote":"時計の表示が固定されたまま"}' ;;
             *'ASK_LATER'*) echo '{"kind":"answer","confidence":"high","message":"前回の決定を確認済み","quote":"ASK_LATER"}' ;;
             *'AFTER_RESET'*) echo '{"kind":"answer","confidence":"high","message":"新しい質問への回答","quote":"AFTER_RESET"}' ;;
             *'NO_BASIS'*) echo '{"kind":"check","confidence":"high","message":"情報不足","quote":"NO_BASIS"}' ;;
@@ -120,6 +128,64 @@ enum ConversationChecks {
     precondition(s.results.last?.text == "新しい質問への回答")
     s.disconnect()
     s.clear()
+
+    s.session = try Session.make(in: root)
+    s.state = .review
+    s.toggleAI(true)
+    s.opt.interval = 30
+    s.accept([turn(1, "SILENT_PAYLOAD")])
+    s.tick()
+    try await finish()
+    let problem = turn(2, "時計の表示が固定されたまま")
+    s.accept([problem])
+    s.tick()
+    try await finish()
+    precondition(s.noteText.contains("表示が止まる"))
+    s.tick()
+    try await finish()
+    precondition(s.results.last?.kind == "check" && !s.locked)
+    s.accept([turn(3, "時計を修正")])
+    s.tick()
+    try await finish()
+    precondition(!s.noteText.contains("表示が止まる") && s.noteText.contains("正常に復帰"))
+    let md = try String(contentsOf: s.session!.md, encoding: .utf8)
+    precondition(!md.contains("経過時間が不明") && md.contains("正常に復帰"))
+    s.request(scribe: true)
+    try await finish()
+    precondition(s.latestNote?.fullOutline == true && s.latestNote?.coveredIDs?.count == 3)
+    s.disconnect()
+    s.clear()
+    var queue = AssistQueue()
+    let topic = MeetingTopic(title: "時計", point: "表示不良", issue: "停止", quote: problem.text)
+    queue.update([topic], from: [turn(0, "違う発言")])
+    precondition(queue.pending == 0)
+    queue.update([topic,topic], from: [problem])
+    precondition(queue.pending == 1 && queue.plan(in: [problem])?.issue == "停止")
+    queue.update([MeetingTopic(title: "時計", point: "復帰")], from: [])
+    precondition(queue.pending == 0)
+    let direct = turn(5, "時計の表示が固定されたままですか？")
+    queue.add([direct])
+    queue.update([topic], from: [direct])
+    let plan = queue.plan(in: [direct])!
+    precondition(plan.issue == nil)
+    queue.complete(plan, answered: true)
+    precondition(queue.pending == 0)
+    let archive = try Session.make(in: root)
+    try append(turn(1, "はい"), archive.rejected)
+    try append(turn(2, "古い記録"), archive.transcript)
+    try append(Advice(at: 2, kind: "summary", text: "以前の要点"), archive.log)
+    s.restore(archive.dir)
+    precondition(s.rejected.count == 1 && s.turns.count == 1 && s.noteText.contains("以前の要点"))
+    s.toggleAI(true)
+    s.tick()
+    precondition(!s.locked)
+    s.disconnect()
+    s.clear()
+    let fragments = [turn(0,"会議全体を"), turn(1,"要約してください"), turn(2,"次の話題"), turn(7,"再開")]
+    let grouped = Utterance.paragraphs(fragments)
+    precondition(grouped.count == 3 && grouped.first?.text == "会議全体を要約してください。")
+    precondition(fragments.first?.text == "会議全体を")
+    print("PASS: paragraph boundaries, issue verification, no-update context, resolution and full refresh")
 
     let context = MeetingContext(brief: "受付は水曜日までです。")
     func reply(_ text: String, focus: Bool, automatic: Bool) throws -> Advice? {

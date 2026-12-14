@@ -52,7 +52,7 @@ enum ContextChecks {
         *'--model haiku'*)
           test ! -f schedule.md || exit 23
           case "$*" in *'Read,Grep,Glob'*) exit 24 ;; esac
-          echo '日程の確認'
+          echo '{"topics": [{"title": "議題4", "point": "日程の確認"}]}'
           ;;
         *'--model sonnet'*)
           case "$input" in

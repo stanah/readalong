@@ -6,12 +6,32 @@ struct AssistQueue {
     var focus: Utterance?
     var material: [Utterance]
     var ids: Set<UUID>
+    var issue: String? = nil
+    var title: String? = nil
   }
   private(set) var questions: [Utterance] = []
   private var other: [Utterance] = []
   // A repeat can arrive after the original was dispatched or completed.
   private var lastQuestion: (track: Track, at: Double, key: String)?
-  var pending: Int { questions.count + other.count }
+  private var issues = [(title: String, issue: String, focus: Utterance)]()
+  private var handled = [String: String]()
+  private var answered = Set<UUID>()
+  var urgent: Int { questions.count + issues.count }
+  var pending: Int { urgent + other.count }
+
+  mutating func update(_ topics: [MeetingTopic], from turns: [Utterance]) {
+    for topic in topics {
+      let issue = topic.issue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if handled[topic.title] == issue { continue }
+      issues.removeAll { $0.title == topic.title }
+      handled[topic.title] = nil
+      guard !issue.isEmpty, let quote = topic.quote, quote.count >= 3,
+        let focus = turns.last(where: { $0.text.contains(quote) }),
+        Self.route(focus.text) != .contextOnly else { continue }
+      handled[topic.title] = issue
+      if !answered.contains(focus.id) { issues.append((topic.title, issue, focus)) }
+    }
+  }
 
   private enum Route { case question, review, contextOnly }
   private static let punctuation = CharacterSet(charactersIn: "。！!…、,，.？?")
@@ -59,6 +79,7 @@ struct AssistQueue {
       return .question
     }
     let endings = [
+      "動かない", "動いてない", "原因がわからない", "困っています",
       "ですか", "ですかね", "ですかねえ", "ますか", "ますかね", "ましたか",
       "でしょうか", "でしょうかね", "だろう", "だろうか", "かな", "かなあ", "かなぁ", "のか",
       "のかね", "なの", "だっけ", "でしたっけ", "ますでしょうか", "んですかねぇ",
@@ -109,11 +130,21 @@ struct AssistQueue {
     if let focus = questions.first {
       return Plan(focus: focus, material: Self.nearby(focus, in: turns), ids: [focus.id])
     }
+    if let item = issues.first {
+      return Plan(focus: item.focus, material: Self.nearby(item.focus, in: turns),
+        ids: [item.focus.id], issue: item.issue, title: item.title)
+    }
     guard !other.isEmpty else { return nil }
     let batch = Array(other.prefix(6))
     return Plan(focus: nil, material: batch, ids: Set(batch.map(\.id)))
   }
-  mutating func complete(_ plan: Plan) {
+  mutating func complete(_ plan: Plan, answered didAnswer: Bool = false) {
+    if didAnswer, let focus = plan.focus {
+      answered.insert(focus.id)
+      issues.removeAll { $0.focus.id == focus.id }
+    } else if let title = plan.title {
+      issues.removeAll { $0.title == title && $0.issue == plan.issue }
+    }
     questions.removeAll { plan.ids.contains($0.id) }
     other.removeAll { plan.ids.contains($0.id) }
   }

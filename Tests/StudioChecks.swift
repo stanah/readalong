@@ -25,9 +25,9 @@ enum StudioChecks {
       case "$*" in
         *"--model haiku"*)
           case "$request" in
-            *"最後の発言"*) echo '最後に追加した要点' ;;
-            *"変更箇所"*) echo '追記した要点' ;;
-            *) echo '初回の要点' ;;
+            *"最後の発言"*) echo '{"topics": [{"title": "議題2", "point": "最後に追加した要点"}]}' ;;
+            *"変更箇所"*) echo '{"topics": [{"title": "議題1", "point": "追記した要点"}]}' ;;
+            *) echo '{"topics": [{"title": "議題0", "point": "初回の要点"}]}' ;;
           esac ;;
         *"--model sonnet"*)
           case "$request" in

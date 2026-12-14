@@ -33,8 +33,21 @@ import SwiftUI
   @Published var liveChecks = true
   @Published var elapsed = 0.0
   @Published var session: Session?
-  @Published var turns = [Utterance]()
-  @Published var results = [Advice]()
+  @Published var turns = [Utterance]() {
+    didSet { paragraphs = Utterance.paragraphs(turns) }
+  }
+  private(set) var paragraphs = [Utterance]()
+  @Published var rejected = [Utterance]()
+  private var chosen: Utterance?
+  var selection: Utterance? {
+    guard let selected else { return nil }
+    return chosen?.id == selected ? chosen : turns.first { $0.id == selected }
+  }
+  private var preceding = ""
+  private(set) var outline = MeetingOutline([])
+  @Published var results = [Advice]() {
+    didSet { outline = MeetingOutline(results) }
+  }
   @Published var levels = [Track: Float]()
   @Published var selected: UUID?
   @Published var question = ""
@@ -86,10 +99,7 @@ import SwiftUI
   private var autoNotes = Set<UUID>()
   private var consecutiveQuestions = 0
   private var asrFailures = 0
-  var noteText: String {
-    results.filter { $0.kind == "summary" }.map { "[\(stamp($0.at))] \($0.text)" }
-      .joined(separator: "\n\n")
-  }
+  var noteText: String { outline.text }
   var connectionStatus: String {
     if demo { return "デモ" }
     if !enabled { return "オフ" }
@@ -116,7 +126,7 @@ import SwiftUI
     if demo { return "デモ · ここまで要約で更新" }
     if !enabled { return "Claude Code オフ" }
     if preparing { return "資料を準備中" }
-    if writing { return "未要約の発言を要約中" }
+    if writing { return "話題ごとに要約中" }
     if failedNotes > 0 { return noteResult }
     if opt.interval == 0 { return "手動のみ" + (noteResult.isEmpty ? "" : " · " + noteResult) }
     if autoNotes.isEmpty { return noteResult.isEmpty ? "新しい発言待ち" : noteResult }
@@ -136,10 +146,10 @@ import SwiftUI
     }
     if !liveChecks { return "自動オフ · 手動で質問できます" }
     if failedChecks > 0 { return checkResult }
-    if !queue.questions.isEmpty { return "質問 \(queue.questions.count)件 · 回答待ち" }
+    if queue.urgent > 0 { return "質問 \(queue.urgent)件 · 回答待ち" }
     if queue.pending > 0 { return "発言 \(queue.pending)件 · 照合待ち" }
     if !checkResult.isEmpty { return checkResult }
-    return hasEvidence ? "質問や資料との食い違いを確認します" : "具体的な質問を待っています"
+    return hasEvidence ? "質問や資料との食い違いを確認します" : "質問や未解決事項を待っています"
   }
   private func log(_ item: Activity) {
     guard let session else { return }
@@ -152,8 +162,7 @@ import SwiftUI
   }
   func accept(_ added: [Utterance], clipStart: Double? = nil) {
     guard !added.isEmpty else { return }
-    turns += added
-    turns.sort { $0.at < $1.at }
+    turns = (turns + added).sorted { $0.at < $1.at }
     guard enabled else { return }
     // A clip spanning a switch can include speech from before the switch.
     if let clipStart, clipStart < scribeFrom { return }
@@ -164,7 +173,6 @@ import SwiftUI
     queue.add(added, includeReview: hasEvidence)
   }
   private var generation = UUID()
-  private var noteSource = Set<UUID>()
   private var health = [Track: Double]()
   private var activeOpt = Options()
   var isActive: Bool { state == .recording || state == .paused }
@@ -239,7 +247,7 @@ import SwiftUI
       opt.interval > 0 && !autoNotes.isEmpty && now >= noteRetry
       && (drained || failedNotes > 0 || now.timeIntervalSince(lastNoteAt) >= Double(opt.interval))
     // Finish the final note before draining queued assistant reviews.
-    if check && !queue.questions.isEmpty && (!note || (!drained && consecutiveQuestions < 2)) {
+    if check && queue.urgent > 0 && (!note || (!drained && consecutiveQuestions < 2)) {
       request(scribe: false, automatic: true)
     } else if note {
       request(scribe: true, automatic: true)
@@ -256,6 +264,7 @@ import SwiftUI
       checking = false
       automaticReader = false
     }
+    preceding = ""
     queue = AssistQueue()
     lastCheck = .distantPast
     checkRetry = .distantPast
@@ -349,6 +358,7 @@ import SwiftUI
     memory = MeetingMemory()
     lastAutoSummary = ""
     consecutiveQuestions = 0
+    preceding = ""
     queue = AssistQueue()
     lastCheck = .distantPast
     noteRetry = .distantPast
@@ -375,12 +385,13 @@ import SwiftUI
     clock = nil
     disconnect()
     turns = []
+    rejected = []
+    chosen = nil
     results = []
     selected = nil
     session = nil
     fixedContext = nil
     question = ""
-    noteSource.removeAll()
     demoStep = 0
     problem = ""
     aiError = ""
@@ -520,6 +531,8 @@ import SwiftUI
         problem = "文字起こしに失敗しました。音声は保存済みです。" + e.localizedDescription
       case .success(let batch):
         do {
+          for t in batch.rejected { try append(t, session.rejected) }
+          rejected += batch.rejected
           for t in batch.turns { try append(t, session.transcript) }
           try append(clip.file, session.dir.appendingPathComponent("completed.jsonl"))
           let status =
@@ -577,18 +590,12 @@ import SwiftUI
       let messages: [Advice] = try readRows(archive.log)
       fixedContext = try archive.loadContext()
       session = archive
+      rejected = try readRows(archive.rejected)
       turns = old.sorted { $0.at < $1.at }
       results = messages
       let inputs = Set(index.map(\.track))
       recordedInputs = Track.allCases.filter { inputs.contains($0) }.map(\.name).joined(
         separator: " ＋ ")
-      for entry in messages where entry.kind == "summary" {
-        if let ids = entry.coveredIDs {
-          noteSource.formUnion(ids)
-        } else {
-          noteSource.formUnion(old.filter { $0.at <= entry.at }.map(\.id))
-        }
-      }
       elapsed = index.map { $0.start + $0.duration }.max() ?? 0
       state = .review
       startClock()
@@ -624,16 +631,15 @@ import SwiftUI
     // the shared history used for subsequent automatic requests.
     let prior = scribe && !automatic ? String(noteText.suffix(2400))
       : (scribe || liveChecks ? memory.text : "")
+    let tail = automatic && scribe ? preceding : ""
     let stage: String
     if scribe {
       focus = nil
       plan = nil
       stage = automatic ? "scribe.auto" : "scribe.manual"
-      material = turns.filter {
-        !noteSource.contains($0.id) && (!automatic || autoNotes.contains($0.id))
-      }
+      material = automatic ? turns.filter { autoNotes.contains($0.id) } : turns
       guard !material.isEmpty else {
-        noteResult = "すべて要約済みです"
+        noteResult = "発言待ち"
         return
       }
       lastNoteAt = Date()
@@ -648,13 +654,17 @@ import SwiftUI
         consecutiveQuestions = next.focus == nil ? 0 : consecutiveQuestions + 1
         focus = next.focus
         material = next.material
-        stage = focus == nil ? "assist.review" : "assist.question"
+        stage = next.issue != nil ? "assist.issue" : (focus == nil ? "assist.review" : "assist.question")
         checkResult = focus.map { "\(stamp($0.at)) の質問に回答中" } ?? "発言と資料を照合中"
         lastCheck = Date()
       } else {
         plan = nil
-        focus = turns.first(where: { $0.id == selected })
-        material = focus.map { AssistQueue.nearby($0, in: turns) } ?? Array(turns.suffix(6))
+        focus = selection
+        if let focus, turns.first(where: { $0.id == focus.id })?.text != focus.text {
+          material = [focus]
+        } else {
+          material = focus.map { AssistQueue.nearby($0, in: turns) } ?? Array(turns.suffix(6))
+        }
         stage = "assist.manual"
         question = ""
       }
@@ -675,7 +685,7 @@ import SwiftUI
           try Advisor.ask(
             material, snapshot: references, scribe: scribe, question: q, prior: prior,
             opt: options,
-            child: job, context: meeting, focus: focus, automatic: automatic)
+            child: job, context: meeting, focus: focus, automatic: automatic, preceding: tail, issueHint: plan?.issue)
         }
       }.value
       if scribe {
@@ -722,9 +732,12 @@ import SwiftUI
       case .success(let value):
         responseState = "応答あり"
         if let plan {
-          queue.complete(plan)
+          queue.complete(plan, answered: value != nil)
           failedChecks = 0
           checkRetry = .distantPast
+        }
+        if automatic && scribe && (!liveChecks || material.allSatisfy({ assistIDs.contains($0.id) })) {
+          preceding = material.suffix(3).map(\.line).joined(separator: "\n")
         }
         if automatic && scribe && (value == nil || value?.text == lastAutoSummary) {
           // Consume this automatic batch only. The transcript stays available
@@ -758,10 +771,12 @@ import SwiftUI
           results.append(a)
           if scribe {
             let covered = Set(material.map(\.id))
-            noteSource.formUnion(covered)
             if automatic {
               lastAutoSummary = a.text
-              if !liveChecks || covered.isSubset(of: assistIDs) { memory.remember(a) }
+              if !liveChecks || covered.isSubset(of: assistIDs) {
+                memory.remember(a)
+                if liveChecks { queue.update(a.topics ?? [], from: material) }
+              }
             }
             autoNotes.subtract(covered)
             noteResult = "\(stamp(a.at)) 更新 · 新しい発言待ち"
@@ -785,6 +800,7 @@ import SwiftUI
     }
   }
   func choose(_ turn: Utterance) {
+    chosen = turn
     selected = turn.id
     if question.isEmpty {
       question =
@@ -845,7 +861,8 @@ import SwiftUI
         "00:54　定員について質問あり。\n01:12　申し込み締め切りを前日正午とする発言があった。日程は要確認。",
         "01:31　受付締め切りは開催の3日前と確認。\n次のアクション　参加者への連絡担当を確認する。",
       ][demoStep]
-      results.append(Advice(at: elapsed, kind: "summary", text: note, model: opt.scribe))
+      let topic = MeetingTopic(title: "体験会の受付", point: demoStep == 2 ? "締め切りは開催の3日前です。" : "定員と申し込み条件を確認中です。", detail: note, issue: demoStep == 2 ? "連絡担当は誰か" : "参加定員は何人か")
+      results.append(Advice(at: elapsed, kind: "summary", text: topic.markdown, model: opt.scribe, topics: [topic]))
     } else {
       var answer =
         results.last(where: {

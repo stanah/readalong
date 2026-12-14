@@ -477,12 +477,13 @@ enum Transcriber {
   struct Batch {
     let turns: [Utterance]
     let backend: String
-    let filtered: Int
+    var rejected: [Utterance] = []
+    var filtered: Int { rejected.count }
   }
   static func process(_ clip: Clip, session: Session, opt: Options, child: Child, engine: Resident)
     throws -> Batch
   {
-    let quiet = Batch(turns: [], backend: "無音", filtered: 0)
+    let quiet = Batch(turns: [], backend: "無音")
     guard clip.peak > 0, clip.duration >= 0.25 else { return quiet }
     guard opt.audioValid else { throw Problem("whisper-cli またはローカルモデルが見つかりません。") }
     let dir = fs.temporaryDirectory.appendingPathComponent("Readalong-" + UUID().uuidString)
@@ -500,7 +501,7 @@ enum Transcriber {
     func batch(_ result: WhisperResult, _ backend: String) -> Batch {
       let raw = result.turns(clip: clip)
       let turns = gate.filter(raw)
-      return Batch(turns: turns, backend: backend, filtered: raw.count - turns.count)
+      return Batch(turns: turns, backend: backend, rejected: raw.filter { t in !turns.contains { $0.id == t.id } })
     }
     do {
       let result = try engine.recognize(wav: input, opt: config, child: child)
