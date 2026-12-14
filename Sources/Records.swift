@@ -153,6 +153,8 @@ struct Advice: Codable, Identifiable {
     switch kind {
     case "correction": return "注意 · 前提や資料との相違"
     case "check": return "要確認"
+    case "hypothesis": return "仮説 · 未検証"
+    case "web": return "Web検索"
     case "summary": return "書記ノート"
     default: return "アシスト"
     }

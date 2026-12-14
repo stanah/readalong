@@ -30,7 +30,8 @@ import SwiftUI
         }
         .onChange(of: studio.locked, initial: true) { _, locked in
           DispatchQueue.main.async {
-            for win in NSApp.windows where win.isVisible && win.canBecomeMain && win.title != "Readalong デバッグ" {
+            for win in NSApp.windows
+            where win.isVisible && win.canBecomeMain && win.title != "Readalong デバッグ" {
               win.standardWindowButton(.closeButton)?.isEnabled = !locked
             }
           }
@@ -169,7 +170,10 @@ struct Setup: View {
 struct AdviceItem: View {
   let a: Advice
   var dense = false
-  var color: Color { a.kind == "correction" ? .orange : a.kind == "check" ? .secondary : .purple }
+  var color: Color {
+    a.kind == "correction"
+      ? .orange : a.kind == "hypothesis" ? .orange : a.kind == "check" ? .secondary : .purple
+  }
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
       HStack {
@@ -189,8 +193,16 @@ struct AdviceItem: View {
       if !a.location.isEmpty {
         VStack(alignment: .leading, spacing: 7) {
           Text(a.location).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-          Text(a.source).font(.system(size: 12, design: .monospaced)).fixedSize(
-            horizontal: false, vertical: true)
+          if a.kind == "web" {
+            ForEach(a.source.components(separatedBy: "\n"), id: \.self) { raw in
+              if let url = AssistSearch.source(raw) {
+                Link(raw, destination: url).font(.caption).lineLimit(2)
+              }
+            }
+          } else {
+            Text(a.source).font(.system(size: 12, design: .monospaced)).fixedSize(
+              horizontal: false, vertical: true)
+          }
         }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(
           Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
       }
@@ -212,6 +224,9 @@ struct MainView: View {
   @State private var startConfirm = false
   @State private var details = false
   @Environment(\.openWindow) private var openWindow
+  @State private var showWeb = false
+  @State private var webQuery = ""
+  @State private var showDecisions = false
   @State private var latest = true
   @State private var raw = false
   @State private var fullSize: NSRect?
@@ -222,7 +237,9 @@ struct MainView: View {
   }
   var messages: [Advice] {
     s.results.filter {
-      $0.kind != "summary" && (s.selectedTab == 0 || $0.kind == "correction" || $0.kind == "check")
+      $0.kind != "summary"
+        && (s.selectedTab == 0 || $0.kind == "correction" || $0.kind == "check"
+          || $0.kind == "hypothesis")
     }
   }
   private var consentMessage: String {
@@ -634,13 +651,40 @@ struct MainView: View {
             .help("具体的な質問と、事前メモや資料との食い違いを確認します。独り言や重複する質問は抑えます。")
         }
       }
-      Text(s.assistStatus).foregroundStyle(.secondary).font(.caption)
-        .frame(maxWidth: .infinity, alignment: .leading).fixedSize(
-          horizontal: false, vertical: true)
+      HStack {
+        Text(s.assistStatus).foregroundStyle(.secondary).font(.caption)
+          .frame(maxWidth: .infinity, alignment: .leading).fixedSize(
+            horizontal: false, vertical: true)
+        Button("判定履歴") { showDecisions = true }.controlSize(.small).disabled(s.decisions.isEmpty)
+      }
+      .sheet(isPresented: $showDecisions) {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack {
+            Text("アシストの判定履歴").font(.headline)
+            Spacer()
+            Button("閉じる") { showDecisions = false }
+          }
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+              ForEach(s.decisions.indices.reversed(), id: \.self) { i in
+                let event = s.decisions[i]
+                Text("\(stamp(event.at ?? 0))　\(event.stage)　\(event.result)").font(.callout.bold())
+                Text(
+                  "AI　\(event.modelKind ?? "記録なし")　\(event.confidence ?? "")　\(event.modelReason == nil ? "" : event.modelReasonLabel)"
+                )
+                Text("アプリ　\(event.reasonLabel)").foregroundStyle(.secondary)
+                Divider()
+              }
+            }.textSelection(.enabled)
+          }
+        }.padding(20).frame(width: 540, height: 440)
+      }
       HStack {
         Picker("表示", selection: $s.selectedTab) {
           Text("すべて").tag(0)
-          Text("注意・要確認 \(s.results.filter{$0.kind=="check" || $0.kind=="correction"}.count)").tag(1)
+          Text(
+            "注意・要確認 \(s.results.filter{$0.kind=="check" || $0.kind=="correction" || $0.kind=="hypothesis"}.count)"
+          ).tag(1)
         }.pickerStyle(.segmented).labelsHidden()
         CopyText("表示中のアシストを根拠と一緒にコピー", label: "一覧コピー") {
           messages.map(\.copyText).joined(separator: "\n\n")
@@ -649,7 +693,10 @@ struct MainView: View {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 10) {
           if messages.isEmpty {
-            Text(s.selectedTab == 1 ? "まだ指摘はありません。" : "具体的な質問への回答や、根拠を確認できた食い違いを表示します。発言を選んで直接質問することもできます。").font(
+            Text(
+              s.selectedTab == 1
+                ? "まだ指摘はありません。" : "具体的な質問への回答や、根拠を確認できた食い違いを表示します。発言を選んで直接質問することもできます。"
+            ).font(
               .callout
             ).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(
               .top, 8)
@@ -675,6 +722,34 @@ struct MainView: View {
         }.foregroundStyle(.secondary)
       }
       HStack {
+        if !s.demo {
+          Button("Web検索…") {
+            webQuery = s.question
+            showWeb = true
+          }.disabled(!s.isAIReady || s.checking)
+            .sheet(isPresented: $showWeb, onDismiss: { webQuery = "" }) {
+              VStack(alignment: .leading, spacing: 14) {
+                Text("公開情報をWeb検索").font(.headline)
+                TextField("検索したい内容", text: $webQuery, axis: .vertical).lineLimit(2...5)
+                  .textFieldStyle(.roundedBorder)
+                Text(
+                  "この欄の内容を Claude Code に送り、検索サービスを利用します。機密事項や個人情報は含めないでください。会議の発言・メモ・参照資料は自動で添付しません。Claude Code による外部ログ通信が発生する場合があります。"
+                )
+                HStack {
+                  Spacer()
+                  Button("キャンセル") { showWeb = false }
+                  Button("検索する") {
+                    s.selectedTab = 0
+                    s.request(scribe: false, webQuery: webQuery)
+                    showWeb = false
+                  }.buttonStyle(.borderedProminent)
+                    .disabled(
+                      !s.isAIReady || s.checking
+                        || webQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+              }.padding(20).frame(width: 480)
+            }
+        }
         TextField(s.demo ? "デモの回答例を表示" : "発言や資料について質問…", text: $s.question, axis: .vertical)
           .lineLimit(1...3).textFieldStyle(.roundedBorder)
         Button {
@@ -699,7 +774,9 @@ struct MainView: View {
           s.paragraphs.map(\.line).joined(separator: "\n")
         }.disabled(s.turns.isEmpty)
       }.font(.caption).foregroundStyle(.secondary)
-      if let t = s.paragraphs.last { Text(t.line).lineLimit(3).font(.callout).textSelection(.enabled) }
+      if let t = s.paragraphs.last {
+        Text(t.line).lineLimit(3).font(.callout).textSelection(.enabled)
+      }
       HStack {
         if s.demo { Button(s.demoStep < 2 ? "次の発言" : "最初に戻る") { s.advanceDemo() } }
         Button("要約") { s.request(scribe: true) }.disabled(

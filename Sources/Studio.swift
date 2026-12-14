@@ -75,6 +75,7 @@ import SwiftUI
   @Published var pinging = false
   @Published private(set) var recordedInputs = ""
   @Published private var responseState = "未確認"
+  @Published private(set) var decisions = [Activity]()
   @Published private var checkResult = ""
   @Published private var noteResult = ""
   @Published private var asrResult = ""
@@ -154,12 +155,14 @@ import SwiftUI
   }
   private func log(_ item: Activity) {
     guard let session else { return }
+    if item.stage.hasPrefix("assist.") && item.result != "start" { decisions.append(item) }
     do { try append(item, session.dir.appendingPathComponent("events.jsonl")) } catch {
       problem = "処理ログを保存できませんでした。"
     }
   }
   private var hasEvidence: Bool {
-    !context.folders.isEmpty || !context.brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    !context.folders.isEmpty
+      || !context.brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
   func accept(_ added: [Utterance], clipStart: Double? = nil) {
     guard !added.isEmpty else { return }
@@ -388,6 +391,7 @@ import SwiftUI
     turns = []
     rejected = []
     chosen = nil
+    decisions = []
     results = []
     selected = nil
     session = nil
@@ -594,6 +598,9 @@ import SwiftUI
       rejected = try readRows(archive.rejected)
       turns = old.sorted { $0.at < $1.at }
       results = messages
+      let history: [Activity] =
+        (try? readRows(archive.dir.appendingPathComponent("events.jsonl"))) ?? []
+      decisions = history.filter { $0.stage.hasPrefix("assist.") && $0.result != "start" }
       let inputs = Set(index.map(\.track))
       recordedInputs = Track.allCases.filter { inputs.contains($0) }.map(\.name).joined(
         separator: " ＋ ")
@@ -612,14 +619,17 @@ import SwiftUI
         && fs.fileExists(atPath: $0.appendingPathComponent("tracks.jsonl").path)
     }.sorted { $0.lastPathComponent > $1.lastPathComponent }
   }
-  func request(scribe: Bool, automatic: Bool = false) {
+  func request(scribe: Bool, automatic: Bool = false, webQuery: String? = nil) {
+    if webQuery != nil && (scribe || automatic || demo) { return }
     guard isAIReady else { return }
     if demo {
       demoReply(scribe: scribe)
       return
     }
     guard let session, scribe ? !writing : !checking else { return }
-    let q = automatic || scribe ? "" : question.trimmingCharacters(in: .whitespacesAndNewlines)
+    let q =
+      automatic || scribe
+      ? "" : (webQuery ?? question).trimmingCharacters(in: .whitespacesAndNewlines)
     if !scribe && !automatic && q.isEmpty { return }
     let job = Child()
     let options = opt
@@ -630,7 +640,9 @@ import SwiftUI
     let focus: Utterance?
     // Manual notes may include earlier or restored turns. Keep them out of
     // the shared history used for subsequent automatic requests.
-    let prior = scribe && !automatic ? String(noteText.suffix(2400))
+    let prior =
+      scribe && !automatic
+      ? String(noteText.suffix(2400))
       : (scribe || liveChecks ? memory.text : "")
     let tail = automatic && scribe ? preceding : ""
     let stage: String
@@ -655,25 +667,32 @@ import SwiftUI
         consecutiveQuestions = next.focus == nil ? 0 : consecutiveQuestions + 1
         focus = next.focus
         material = next.material
-        stage = next.issue != nil ? "assist.issue" : (focus == nil ? "assist.review" : "assist.question")
+        stage =
+          next.issue != nil ? "assist.issue" : (focus == nil ? "assist.review" : "assist.question")
         checkResult = focus.map { "\(stamp($0.at)) の質問に回答中" } ?? "発言と資料を照合中"
         lastCheck = Date()
       } else {
         plan = nil
-        focus = selection
-        if let focus, turns.first(where: { $0.id == focus.id })?.text != focus.text {
-          material = [focus]
+        if webQuery != nil {
+          focus = nil
+          material = []
+          stage = "assist.web"
         } else {
-          material = focus.map { AssistQueue.nearby($0, in: turns) } ?? Array(turns.suffix(6))
+          focus = selection
+          if let focus, turns.first(where: { $0.id == focus.id })?.text != focus.text {
+            material = [focus]
+          } else {
+            material = focus.map { AssistQueue.nearby($0, in: turns) } ?? Array(turns.suffix(6))
+          }
+          stage = "assist.manual"
+          question = ""
         }
-        stage = "assist.manual"
-        question = ""
       }
       automaticReader = automatic
       checking = true
       reader = job
     }
-    let sourceTime = focus?.at ?? material.last?.at
+    let sourceTime = focus?.at ?? material.last?.at ?? elapsed
     let started = Date()
     let model = scribe ? options.scribe : options.assist
     log(
@@ -683,10 +702,14 @@ import SwiftUI
     Task {
       let response = await Task.detached(priority: .userInitiated) {
         Result {
-          try Advisor.ask(
+          if webQuery != nil {
+            return try AssistSearch.run(query: q, at: sourceTime, opt: options, child: job)
+          }
+          return try Advisor.ask(
             material, snapshot: references, scribe: scribe, question: q, prior: prior,
             opt: options,
-            child: job, context: meeting, focus: focus, automatic: automatic, preceding: tail, issueHint: plan?.issue)
+            child: job, context: meeting, focus: focus, automatic: automatic, preceding: tail,
+            issueHint: plan?.issue)
         }
       }.value
       if scribe {
@@ -700,11 +723,15 @@ import SwiftUI
         automaticReader = false
       }
       let seconds = Date().timeIntervalSince(started)
+      var decision: AdvisorResult?
       @MainActor func finish(_ result: String) {
         log(
           Activity(
             stage: stage, result: result, at: sourceTime, seconds: seconds,
-            count: material.count, backend: model))
+            count: material.count, backend: model, modelKind: decision?.modelKind,
+            confidence: decision?.confidence,
+            modelReason: decision?.modelReason,
+            appReason: result == "duplicate" ? "duplicate" : decision?.appReason))
       }
       switch response {
       case .failure(let error):
@@ -713,7 +740,7 @@ import SwiftUI
         aiError =
           (scribe ? "書記" : "アシスト") + "　" + error.localizedDescription
           + "　Claude Code のログインとモデルを確認してください。"
-        if !q.isEmpty && question.isEmpty { question = q }
+        if webQuery == nil && !q.isEmpty && question.isEmpty { question = q }
         if automatic {
           let failures = (scribe ? failedNotes : failedChecks) + 1
           let retry = failures == 1 ? Date().addingTimeInterval(15) : Date.distantFuture
@@ -730,14 +757,18 @@ import SwiftUI
         } else if !scribe {
           checkResult = "質問の処理に失敗"
         }
-      case .success(let value):
+      case .success(let outcome):
+        decision = outcome
+        let value = outcome.advice
         responseState = "応答あり"
         if let plan {
           queue.complete(plan, answered: value != nil)
           failedChecks = 0
           checkRetry = .distantPast
         }
-        if automatic && scribe && (!liveChecks || material.allSatisfy({ assistIDs.contains($0.id) })) {
+        if automatic && scribe
+          && (!liveChecks || material.allSatisfy({ assistIDs.contains($0.id) }))
+        {
           preceding = material.suffix(3).map(\.line).joined(separator: "\n")
         }
         if automatic && scribe && (value == nil || value?.text == lastAutoSummary) {
@@ -752,11 +783,11 @@ import SwiftUI
         }
         guard var a = value else {
           finish("none")
-          if !scribe { checkResult = "確認済み · 該当なし" }
+          if !scribe { checkResult = "確認済み · 該当なし · " + (decisions.last?.reasonLabel ?? "理由不明") }
           if !automatic { aiError = "根拠のある回答を取得できませんでした。" }
           return
         }
-        if automatic && !scribe
+        if automatic && !scribe && !(focus.map { AssistQueue.explicit($0.text) } ?? false)
           && results.suffix(12).contains(where: {
             $0.kind == a.kind && !$0.quote.isEmpty && $0.quote == a.quote && $0.at == a.at
               && $0.question.isEmpty
@@ -862,8 +893,12 @@ import SwiftUI
         "00:54　定員について質問あり。\n01:12　申し込み締め切りを前日正午とする発言があった。日程は要確認。",
         "01:31　受付締め切りは開催の3日前と確認。\n次のアクション　参加者への連絡担当を確認する。",
       ][demoStep]
-      let topic = MeetingTopic(title: "体験会の受付", point: demoStep == 2 ? "締め切りは開催の3日前です。" : "定員と申し込み条件を確認中です。", detail: note, issue: demoStep == 2 ? "連絡担当は誰か" : "参加定員は何人か")
-      results.append(Advice(at: elapsed, kind: "summary", text: topic.markdown, model: opt.scribe, topics: [topic]))
+      let topic = MeetingTopic(
+        title: "体験会の受付", point: demoStep == 2 ? "締め切りは開催の3日前です。" : "定員と申し込み条件を確認中です。", detail: note,
+        issue: demoStep == 2 ? "連絡担当は誰か" : "参加定員は何人か")
+      results.append(
+        Advice(
+          at: elapsed, kind: "summary", text: topic.markdown, model: opt.scribe, topics: [topic]))
     } else {
       var answer =
         results.last(where: {

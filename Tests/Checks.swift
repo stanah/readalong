@@ -93,7 +93,7 @@ import Foundation
     for scribe in [true, false] {
       let result = try Advisor.ask(
         turns, snapshot: local, scribe: scribe, question: "", prior: "", opt: cfg, child: Child())
-      precondition(result?.kind == (scribe ? "summary" : "correction"))
+      precondition(result.advice?.kind == (scribe ? "summary" : "correction"))
     }
     print("PASS: separate models and stdin contracts with stub CLI")
     try GateChecks.run(in: root)

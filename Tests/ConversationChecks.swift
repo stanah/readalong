@@ -42,6 +42,7 @@ enum ConversationChecks {
           esac ;;
         *'--model sonnet'*)
           case "$request" in
+            *'アシストしてください'*) echo '{"kind":"none","reason":"insufficient_context"}' ;;
             *'表示が止まる'*) echo '{"kind":"check","confidence":"high","message":"開始時刻と表示時刻の差を確認","quote":"時計の表示が固定されたまま"}' ;;
             *'ASK_LATER'*) echo '{"kind":"answer","confidence":"high","message":"前回の決定を確認済み","quote":"ASK_LATER"}' ;;
             *'AFTER_RESET'*) echo '{"kind":"answer","confidence":"high","message":"新しい質問への回答","quote":"AFTER_RESET"}' ;;
@@ -159,7 +160,7 @@ enum ConversationChecks {
     let topic = MeetingTopic(title: "時計", point: "表示不良", issue: "停止", quote: problem.text)
     queue.update([topic], from: [turn(0, "違う発言")])
     precondition(queue.pending == 0)
-    queue.update([topic,topic], from: [problem])
+    queue.update([topic, topic], from: [problem])
     precondition(queue.pending == 1 && queue.plan(in: [problem])?.issue == "停止")
     queue.update([MeetingTopic(title: "時計", point: "復帰")], from: [])
     precondition(queue.pending == 0)
@@ -181,11 +182,90 @@ enum ConversationChecks {
     precondition(!s.locked)
     s.disconnect()
     s.clear()
-    let fragments = [turn(0,"会議全体を"), turn(1,"要約してください"), turn(2,"次の話題"), turn(7,"再開")]
+    let directFolder = try Session.make(in: root)
+    s.session = directFolder
+    s.state = .review
+    s.toggleAI(true)
+    s.opt.interval = 0
+    let request = turn(2, "アシストしてください。")
+    s.accept([turn(1, "操作の対象"), request])
+    s.tick()
+    try await finish()
+    precondition(s.results.last?.kind == "check" && s.results.last?.quote == request.text)
+    precondition(
+      s.decisions.last?.modelReason == "insufficient_context"
+        && s.decisions.last?.appReason == "clarification")
+    s.disconnect()
+    s.restore(directFolder.dir)
+    precondition(s.decisions.last?.modelKind == "none")
+    s.clear()
+    func decision(_ raw: String) throws -> AdvisorResult {
+      let t = turn(4, "対象はいつですか？")
+      return try Review.parse(raw).decide(
+        snapshot: nil, turns: [t], question: "", model: "test", now: t.at,
+        context: MeetingContext(), focus: t, automatic: true)
+    }
+    let hidden = try decision(#"{"kind":"none","reason":"PRIVATE_TEXT"}"#)
+    precondition(hidden.modelReason == "unspecified" && hidden.advice == nil)
+    let mismatch = try decision(
+      #"{"kind":"answer","confidence":"high","quote":"別の発言","message":"回答"}"#)
+    precondition(mismatch.appReason == "quote_mismatch" && mismatch.advice == nil)
+    let falseSource = try decision(
+      #"{"kind":"answer","confidence":"low","file":"missing","line":5,"excerpt":"foo","message":"回答"}"#
+    )
+    precondition(falseSource.appReason == "source_mismatch" && falseSource.advice == nil)
+    let tools = Advisor.arguments(model: "sonnet", readReferences: true, web: true)
+    precondition(tools.contains("WebSearch") && !tools.contains("Read,Grep,Glob"))
+    precondition(!Advisor.arguments(model: "sonnet", readReferences: true).contains("WebSearch"))
+    let stream = #"""
+      {"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","id":"web"}]}}
+      {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"web"}]},"tool_use_result":{"results":[{"content":[{"url":"https://example.org/doc"},{"url":"file:///tmp/unsafe"}]}]}}
+      {"type":"result","is_error":false,"result":"{\"answer\":\"回答\",\"urls\":[\"https://example.org/doc\",\"https://example.net/fake\",\"file:///tmp/unsafe\"]}"}
+      """#
+    let web = try AssistSearch.parse(Data(stream.utf8), query: "公開情報", at: 5, model: "test")
+    precondition(web.advice?.source == "https://example.org/doc")
+    do {
+      _ = try AssistSearch.parse(
+        Data(stream.replacingOccurrences(of: "WebSearch", with: "Read").utf8), query: "test", at: 5,
+        model: "test")
+      preconditionFailure("unsupported tool")
+    } catch {}
+    let webCLI = root.appendingPathComponent("web-fixture")
+    try put(
+      """
+      #!/bin/sh
+      payload=$(cat)
+      case "$*" in *Read*|*Glob*|*Grep*) exit 21 ;; *WebSearch*) ;; *) exit 22 ;; esac
+      case "$payload" in *PRIVATE_DATA*) exit 23 ;; *PUBLIC_QUERY*) ;; *) exit 24 ;; esac
+      cat <<'DATA'
+      \(stream)
+      DATA
+      """, webCLI)
+    try fs.setAttributes([.posixPermissions: 0o700], ofItemAtPath: webCLI.path)
+    s.opt.claude = webCLI.path
+    s.draft = MeetingContext(brief: "PRIVATE_DATA")
+    s.session = try Session.make(in: root)
+    s.state = .review
+    s.toggleAI(true)
+    s.accept([turn(7, "PRIVATE_DATA")])
+    s.question = "PRIVATE_DATA"
+    s.request(scribe: false, webQuery: "PUBLIC_QUERY")
+    try await finish()
+    precondition(s.results.last?.kind == "web" && s.results.last?.question == "PUBLIC_QUERY")
+    precondition(s.decisions.last?.stage == "assist.web" && s.decisions.last?.count == 0)
+    s.disconnect()
+    s.clear()
+    s.opt.claude = cli.path
+    print(
+      "PASS: explicit requests, decision log privacy, evidence rejection, isolated WebSearch and verified URLs"
+    )
+    let fragments = [turn(0, "会議全体を"), turn(1, "要約してください"), turn(2, "次の話題"), turn(7, "再開")]
     let grouped = Utterance.paragraphs(fragments)
     precondition(grouped.count == 3 && grouped.first?.text == "会議全体を要約してください。")
     precondition(fragments.first?.text == "会議全体を")
-    print("PASS: paragraph boundaries, issue verification, no-update context, resolution and full refresh")
+    print(
+      "PASS: paragraph boundaries, issue verification, no-update context, resolution and full refresh"
+    )
 
     let context = MeetingContext(brief: "受付は水曜日までです。")
     func reply(_ text: String, focus: Bool, automatic: Bool) throws -> Advice? {
@@ -193,15 +273,19 @@ enum ConversationChecks {
       return try Advisor.ask(
         [target], snapshot: nil, scribe: false, question: automatic ? "" : "根拠を教えてください",
         prior: "", opt: s.opt, child: Child(), context: context,
-        focus: focus ? target : nil, automatic: automatic)
+        focus: focus ? target : nil, automatic: automatic
+      ).advice
     }
     let low = try reply("WEAK_ANSWER", focus: true, automatic: true)
     let uncertain = try reply("NO_BASIS", focus: true, automatic: true)
     let manual = try reply("NO_BASIS", focus: true, automatic: false)
     let verified = try reply("VALID_FACT", focus: false, automatic: true)
     let invalid = try reply("UNSUPPORTED", focus: false, automatic: true)
-    precondition(low == nil && uncertain == nil && manual?.kind == "check")
-    precondition(verified?.kind == "correction" && verified?.source == context.brief && invalid == nil)
-    print("PASS: shared decisions, late audio, consent reset, manual isolation, no-change, abstention, evidence")
+    precondition(low?.kind == "hypothesis" && uncertain?.kind == "check" && manual?.kind == "check")
+    precondition(
+      verified?.kind == "correction" && verified?.source == context.brief && invalid == nil)
+    print(
+      "PASS: shared decisions, late audio, consent reset, manual isolation, no-change, abstention, evidence"
+    )
   }
 }

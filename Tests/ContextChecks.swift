@@ -80,7 +80,7 @@ enum ContextChecks {
           turns, snapshot: attached ? snapshot : nil, scribe: scribe,
           question: attached && !scribe ? "WITH_FOLDERS" : "", prior: "",
           opt: options, child: Child(), context: context)
-        precondition(result?.kind == (scribe ? "summary" : "correction"))
+        precondition(result.advice?.kind == (scribe ? "summary" : "correction"))
       }
     }
     print("PASS: both roles receive context, only assistant gets selected files, no host paths")
